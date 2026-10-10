@@ -116,7 +116,10 @@ def _load_rgb(path, half_size):
                                      else base_ev)
         with rawpy.imread(str(path)) as raw:
             rgb = raw.postprocess(**opts)
-        return lens.correct(rgb, path)
+            flip = int(getattr(raw.sizes, "flip", 0) or 0)
+        if propio:
+            return rgb    # sale de la fusion: sus tomas ya se corrigieron
+        return lens.correct(rgb, path, flip)
     tiff16 = _load_tiff16(path)
     if tiff16 is not None:
         return lens.correct(tiff16, path)

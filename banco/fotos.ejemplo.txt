@@ -1,0 +1,6 @@
+# Fotos del banco de pruebas: una ruta por linea. Copia este archivo como
+# fotos.txt (que no se sube a git: las rutas son de tu maquina).
+# Conviene que haya de todo: colores intensos en sombra, contraluz con
+# ventanas, noche, piel, cielo, y algun JPG/HEIC ademas de los RAW.
+C:\Users\tu_usuario\Pictures\sillon_azul.dng
+C:\Users\tu_usuario\Pictures\contraluz_ventana.dng

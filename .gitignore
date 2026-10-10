@@ -63,6 +63,10 @@ test_export.jpg
 /*.jpeg
 /*.png
 
+# Banco de pruebas: la lista de fotos y sus resultados son de esta maquina
+banco/fotos.txt
+banco/resultados/
+
 # ---- Notas de trabajo -----------------------------------------------
 # Referencia interna y diario de desarrollo: son apuntes propios, no
 # documentación del proyecto. El README es lo que se publica.

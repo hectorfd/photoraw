@@ -6,6 +6,7 @@ EXIF, se busca su perfil en la base de datos de lensfun -viene empaquetada
 con lensfunpy, sin descargas aparte- y si aparece se corrige. Sin perfil no
 hay nada que hacer y la foto sale tal cual, sin avisar: es lo normal en
 moviles y en muchas compactas, que no traen esos datos en el EXIF."""
+import functools
 from pathlib import Path
 
 import cv2
@@ -102,12 +103,172 @@ def _find_modifier(info, width, height):
     return mod
 
 
-def correct(rgb, path):
+# --- vineteado que trae el propio DNG -----------------------------------
+# Los DNG de iPhone (y de muchas apps y camaras) traen dentro la correccion
+# de su objetivo como «opcodes» (etiqueta OpcodeList3): instrucciones que el
+# revelador debe aplicar despues de interpolar el color. Camera Raw y
+# Lightroom las aplican solas; LibRaw las ignora. En los iPhone 16 de Hector
+# solo viene FixVignetteRadial, y fuerte: las esquinas reciben x3,98 de luz
+# (2 pasos), o sea que sin ella abrian con las esquinas apagadas.
+
+_OPCODE_LIST3 = 0xC74E
+_FIX_VIGNETTE_RADIAL = 3
+
+
+def _tiff_ifds(data):
+    """Recorre el TIFF: IFD0, los siguientes y los SubIFD (donde los DNG
+    guardan la imagen RAW y sus opcodes). Devuelve (endian, [ifd, ...]) con
+    cada ifd como {etiqueta: (tipo, cuenta, offset_o_valor)}."""
+    import struct
+    if data[:2] == b"II":
+        e = "<"
+    elif data[:2] == b"MM":
+        e = ">"
+    else:
+        return None, []
+    pendientes = [struct.unpack(e + "I", data[4:8])[0]]
+    vistos, ifds = set(), []
+    while pendientes and len(ifds) < 32:
+        off = pendientes.pop()
+        if not off or off in vistos or off + 2 > len(data):
+            continue
+        vistos.add(off)
+        n = struct.unpack(e + "H", data[off:off + 2])[0]
+        ifd = {}
+        for i in range(n):
+            p = off + 2 + 12 * i
+            tag, typ, cnt = struct.unpack(e + "HHI", data[p:p + 8])
+            ifd[tag] = (typ, cnt, data[p + 8:p + 12])
+        ifds.append(ifd)
+        sig = off + 2 + 12 * n
+        pendientes.append(struct.unpack(e + "I", data[sig:sig + 4])[0])
+        if 330 in ifd:                     # SubIFDs
+            typ, cnt, raw = ifd[330]
+            if cnt == 1:
+                pendientes.append(struct.unpack(e + "I", raw)[0])
+            else:
+                p = struct.unpack(e + "I", raw)[0]
+                pendientes += list(struct.unpack(e + "%dI" % cnt,
+                                                 data[p:p + 4 * cnt]))
+    return e, ifds
+
+
+@functools.lru_cache(maxsize=64)
+def _dng_vignette_cached(path, mtime):
+    import struct
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    e, ifds = _tiff_ifds(data)
+    for ifd in ifds:
+        if _OPCODE_LIST3 not in ifd:
+            continue
+        _, cnt, raw = ifd[_OPCODE_LIST3]
+        off = struct.unpack(e + "I", raw)[0]
+        b = data[off:off + cnt]
+        # la lista de opcodes va SIEMPRE en big-endian, sea cual sea el TIFF
+        n = struct.unpack(">I", b[:4])[0]
+        p = 4
+        for _ in range(n):
+            oid, _ver, _flags, size = struct.unpack(">IIII", b[p:p + 16])
+            if oid == _FIX_VIGNETTE_RADIAL and size >= 56:
+                return struct.unpack(">7d", b[p + 16:p + 72])
+            p += 16 + size
+    return None
+
+
+def dng_vignette(path):
+    """(k0..k4, cx, cy) del FixVignetteRadial del DNG, o None si no lo trae."""
+    if Path(path).suffix.lower() != ".dng":
+        return None
+    try:
+        return _dng_vignette_cached(str(path), Path(path).stat().st_mtime)
+    except Exception:
+        return None
+
+
+def _vignette_gain(params, h, w):
+    """Mapa de ganancia (alto x ancho) segun la especificacion DNG:
+    g = 1 + k0 r^2 + k1 r^4 + k2 r^6 + k3 r^8 + k4 r^10, con r la distancia
+    al centro optico dividida por la del centro a la esquina mas lejana."""
+    k0, k1, k2, k3, k4, cx, cy = params
+    x0, y0 = cx * (w - 1), cy * (h - 1)
+    m2 = max((x0) ** 2 + (y0) ** 2, (w - 1 - x0) ** 2 + (y0) ** 2,
+             (x0) ** 2 + (h - 1 - y0) ** 2, (w - 1 - x0) ** 2 + (h - 1 - y0) ** 2)
+    ys = ((np.arange(h, dtype=np.float32) - y0) ** 2 / m2)[:, None]
+    xs = ((np.arange(w, dtype=np.float32) - x0) ** 2 / m2)[None, :]
+    r2 = ys + xs
+    g = k4 * r2 + k3
+    for k in (k2, k1, k0):
+        g = g * r2 + k
+    g = g * r2 + 1.0
+    return np.maximum(g, 0.0).astype(np.float32)
+
+
+def _orient(img, flip):
+    """La misma orientacion que da LibRaw a la foto (convencion dcraw)."""
+    if flip & 1:
+        img = img[:, ::-1]
+    if flip & 2:
+        img = img[::-1]
+    if flip & 4:
+        img = img.T
+    return np.ascontiguousarray(img)
+
+
+# ida y vuelta entre la curva BT.709 con que revela LibRaw y luz lineal
+_L16 = np.linspace(0.0, 1.0, 65536)
+_BT709_A_LINEAL16 = np.where(_L16 < 0.081, _L16 / 4.5,
+                             ((_L16 + 0.099) / 1.099) ** (1 / 0.45)).astype(np.float32)
+_LINEAL_A_BT709 = np.where(_L16 < 0.018, _L16 * 4.5,
+                           1.099 * _L16 ** 0.45 - 0.099).astype(np.float32)
+
+
+def apply_dng_vignette(rgb, path, flip=0, linear=False):
+    """Aplica el vineteado del DNG a la foto que salio de LibRaw (uint8 o
+    uint16 con la curva BT.709, o float32 0..1 lineal si `linear`). `flip`:
+    `raw.sizes.flip`, porque los coeficientes vienen en la orientacion del
+    sensor. Sin vineteado en el archivo devuelve `rgb` tal cual."""
+    params = dng_vignette(path)
+    if params is None:
+        return rgb
+    h, w = rgb.shape[:2]
+    if flip & 4:
+        h, w = w, h
+    gain = _orient(_vignette_gain(params, h, w), flip)
+    if gain.shape != rgb.shape[:2]:
+        return rgb
+    gain = gain[..., None]
+    top = {np.dtype(np.uint16): 65535.0, np.dtype(np.uint8): 255.0}.get(rgb.dtype, 1.0)
+    if linear:
+        lin = rgb.astype(np.float32) / top
+    elif rgb.dtype == np.uint16:
+        lin = _BT709_A_LINEAL16[rgb]
+    else:
+        x = np.clip(rgb.astype(np.float32) / top, 0.0, 1.0)
+        lin = _BT709_A_LINEAL16[(x * 65535 + 0.5).astype(np.uint16)]
+    lin *= gain
+    np.clip(lin, 0.0, 1.0, out=lin)
+    out = lin if linear else _LINEAL_A_BT709[(lin * 65535 + 0.5).astype(np.uint32)]
+    if rgb.dtype == np.uint16:
+        return (out * 65535 + 0.5).astype(np.uint16)
+    if rgb.dtype == np.uint8:
+        return (out * 255 + 0.5).astype(np.uint8)
+    return out
+
+
+def correct(rgb, path, flip=0, linear=False):
     """Corrige distorsion, aberracion cromatica y vineteado sobre `rgb`
     (mismo array que devuelve el resto de `loader`: uint8, uint16 o
-    float32). Si la camara u objetivo no estan en la base de datos, o
-    cualquier paso falla, devuelve `rgb` sin tocar -- nunca por esto se
-    debe quedar una foto sin poder abrirse."""
+    float32). Primero el vineteado que traiga el propio DNG; luego, si la
+    camara y el objetivo estan en lensfun, su perfil. Si algo falla devuelve
+    `rgb` sin tocar -- nunca por esto se debe quedar una foto sin poder
+    abrirse."""
+    try:
+        rgb = apply_dng_vignette(rgb, path, flip, linear)
+    except Exception:
+        pass
     if not available():
         return rgb
     try:

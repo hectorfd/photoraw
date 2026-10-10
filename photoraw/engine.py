@@ -740,26 +740,61 @@ def _local_tones(img, shadows, highlights, region=None):
     (y en sombras levantadas, crecido en la misma proporcion que la zona,
     para que no se aplane). Asi bajar Luces recupera las nubes en vez de
     volverlas gris, y subir Sombras abre la sombra sin lavarla.
-    Trabaja con proporciones entre canales, asi que el color no se pierde."""
+    Trabaja con proporciones entre canales, asi que el color no se pierde.
+
+    Devuelve (foto, levante): `levante` es cuanto se aclaro cada zona (1 =
+    nada), para que `apply_edits` limpie el ruido de color donde se levanto.
+
+    La «luz» de cada pixel NO es la luminancia a secas: en ella el azul pesa
+    un 7 %, y un azul intenso parecia casi negro. Sombras lo trataba como
+    sombra profunda y lo aclaraba de mas: medido en IMG_4212 (sillon azul),
+    Sombras +100 subia el sillon x3,3 y las caras x1,2, y el azul salia
+    fosforescente y con el triple de grano. Mezclando la luminancia con el
+    canal mas brillante, un color intenso cuenta como lo luminoso que es."""
     lum = np.maximum(_luminance(img), 0.0).astype(np.float32)
+    luz = lum * 0.5
+    luz += img.max(-1) * 0.5
     lado = max(region[0], region[1]) if region else max(img.shape[:2])
     # radio relativo al tamano de la foto ENTERA: la vista de detalle y la
     # exportacion ven las mismas zonas que la vista previa (y 2r cabe en el
     # margen de DETAIL_MARGIN a resolucion completa)
-    zonas = _guided_self(lum, max(2.0, 0.007 * lado), 0.01)
+    zonas = _guided_self(luz, max(2.0, 0.007 * lado), 0.01)
     np.clip(zonas, 0.0, 1.0, out=zonas)
     curva = _tone_curve_lut(0.0, 0.0, shadows, highlights, 0.0, 0.0)
     nuevas = curva[_lut_index(zonas)]
-    crece = np.clip(nuevas / np.maximum(zonas, 1e-3), 1.0, 3.0)
+    levante = np.clip(nuevas / np.maximum(zonas, 1e-3), 1.0, 3.0)
+    crece = levante.copy()
+    if shadows > 0:
+        # en una sombra profunda el «detalle» es casi todo grano del sensor:
+        # crecerlo al ritmo de la zona triplicaba el ruido. Ahi crece solo
+        # en parte; desde un 20 % de luz hay textura de verdad y crece entero
+        hondo = np.clip((zonas - 0.03) / 0.17, 0.0, 1.0)
+        crece = 1.0 + (crece - 1.0) * (0.4 + 0.6 * hondo)
     if highlights < 0:
         # en textura muy marcada el filtro se lleva parte del detalle a la
         # zona y al bajarla se aplanaba algo (medido: 86-92 %). Bajar Luces
         # es para RECUPERAR, asi que en las luces el detalle se refuerza
         crece += (-highlights * 0.35) * np.clip((zonas - 0.4) / 0.6, 0.0, 1.0)
-    lum_nueva = nuevas + (lum - zonas) * crece
-    ganancia = np.maximum(lum_nueva, 0.0) / np.maximum(lum, 1e-4)
+    luz_nueva = nuevas + (luz - zonas) * crece
+    ganancia = np.maximum(luz_nueva, 0.0) / np.maximum(luz, 1e-4)
     img *= ganancia[..., None]
-    return img
+    return img, levante
+
+
+def _shadow_chroma_nr(img, levante, region=None):
+    """Limpia el ruido de color solo donde Sombras levanto la foto, y en
+    proporcion a cuanto: lo que Lightroom consigue con su reduccion de color
+    de fabrica (25) en los RAW. Una zona aclarada x2,5 o mas recibe la
+    limpieza entera; lo que no se toco (caras bien iluminadas) queda igual."""
+    peso = np.clip((levante - 1.0) / 1.5, 0.0, 1.0)
+    if float(peso.max()) < 0.05:
+        return img
+    ycc = cv2.cvtColor(img, cv2.COLOR_RGB2YCrCb)
+    limpio = ycc.copy()
+    _chroma_nr(limpio, 0.25, region)
+    peso = peso[..., None]
+    ycc[..., 1:] += (limpio[..., 1:] - ycc[..., 1:]) * peso
+    return np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0.0, 1.0)
 
 
 def _build_channel_luts(e):
@@ -1153,26 +1188,44 @@ def mask_has_curve(mask):
     return [[float(x), float(y)] for x, y in puntos] != DEFAULT_CURVE
 
 
-def _mask_recipe(sub, wmap, a):
+def _mask_recipe(sub, wmap, a, region=None, draft=False):
     """Aplica la receta de UNA mascara sobre `sub` (vista de la foto, se
     modifica en el sitio), pesada por `wmap`.
 
     Mismas formulas que el panel general, para que un ajuste valga lo mismo
     dentro que fuera de una mascara, y cada efecto se mezcla con el peso:
-    resultado = foto + (foto_con_el_efecto - foto) * peso."""
+    resultado = foto + (foto_con_el_efecto - foto) * peso.
+    `region`: (alto, ancho) de la foto ENTERA, para que Luces y Sombras midan
+    sus zonas con el mismo radio que en el panel general.
+    `draft`: borrador al arrastrar (se omite la limpieza de ruido)."""
     wc = wmap[..., None]
 
-    # 1. Tono: los seis mandos forman UNA curva, igual que arriba
+    # 1. Tono: exposicion, contraste, blancos y negros forman UNA curva, y
+    # Luces y Sombras van por zonas (`_local_tones`), igual que arriba. Antes
+    # Luces y Sombras de la mascara iban dentro de la curva, canal a canal:
+    # el metodo viejo del panel general, el del «gris lavado». Medido en
+    # IMG_4212, Sombras +100 en mascara dejaba el sillon azul con la mitad
+    # de color (27 frente a 50) y agrisaba la cara.
     tone = {k: a.get(k, 0.0) for k in ("exposure", "contrast", "highlights",
                                        "shadows", "whites", "blacks")}
+    zonas = tone["shadows"] or tone["highlights"]
     if any(tone.values()):
-        lut = _tone_curve_lut(exposure=tone["exposure"] / EXPOSURE_GAMMA,
-                              contrast=tone["contrast"] / 100.0,
-                              shadows=tone["shadows"] / 100.0,
-                              highlights=tone["highlights"] / 100.0,
-                              whites=tone["whites"] / 100.0,
-                              blacks=tone["blacks"] / 100.0)
-        toned = lut[_lut_index(sub)]
+        curva = any(tone[k] for k in ("exposure", "contrast", "whites", "blacks"))
+        if curva:
+            lut = _tone_curve_lut(exposure=tone["exposure"] / EXPOSURE_GAMMA,
+                                  contrast=tone["contrast"] / 100.0,
+                                  shadows=0.0, highlights=0.0,
+                                  whites=tone["whites"] / 100.0,
+                                  blacks=tone["blacks"] / 100.0)
+            toned = lut[_lut_index(sub)]
+        else:
+            toned = sub.copy()
+        if zonas:
+            toned, levante = _local_tones(toned, tone["shadows"] / 100.0,
+                                          tone["highlights"] / 100.0, region)
+            np.clip(toned, 0.0, 1.0, out=toned)
+            if tone["shadows"] > 0 and not draft:
+                toned = _shadow_chroma_nr(toned, levante, region)
         toned -= sub
         toned *= wc
         sub += toned
@@ -1284,7 +1337,8 @@ def _apply_masks(img, e, ai_masks=None, region=None):
             continue  # mascara vacia (invertida sobre si misma, sin trazos...)
         y0, y1, x0, x1 = box
         _mask_recipe(img[y0:y1, x0:x1], wmap[y0:y1, x0:x1],
-                     m.get("adjust") or {})
+                     m.get("adjust") or {}, region=(gh, gw),
+                     draft=bool(e.get("_draft_skip_detail")))
     return img
 
 
@@ -1603,9 +1657,13 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
     # vez de canal a canal (leer `idx[..., c]` va salteado por la memoria)
     img = tone_lut[_lut_index(img)]
     if e["shadows"] or e["highlights"]:
-        img = _local_tones(img, e["shadows"] / 100.0, e["highlights"] / 100.0,
-                           region)
+        img, levante = _local_tones(img, e["shadows"] / 100.0,
+                                    e["highlights"] / 100.0, region)
         np.clip(img, 0.0, 1.0, out=img)
+        # en el borrador (arrastrando) se omite, como el resto de la
+        # reduccion de ruido: no se aprecia en movimiento y cuesta ~0,25 s
+        if e["shadows"] > 0 and not e.get("_draft_skip_detail"):
+            img = _shadow_chroma_nr(img, levante, region)
 
     _check(should_stop)
 

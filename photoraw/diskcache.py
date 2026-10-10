@@ -140,7 +140,8 @@ def load_preview(path, max_side=2200):
     # de que la conversion de perfil de color funcionara. Los RAW no pasan por
     # ese camino, asi que conservan su cache (decodificarlos de nuevo es lento)
     # "be": los RAW ya no usan el auto-brillo de LibRaw (ver loader)
-    kind = f"prev{max_side}16be2" if loader.is_raw(path) else f"prev{max_side}16icc"
+    # "v": vineteado del propio DNG (lens.apply_dng_vignette)
+    kind = f"prev{max_side}16be2v" if loader.is_raw(path) else f"prev{max_side}16icc"
     entry = _entry(path, kind, "npy")
     if entry is not None and entry.exists():
         try:
