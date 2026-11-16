@@ -49,6 +49,7 @@ GROUPS = [
            "matte_", "mystical_", "glow_"), True),
     ("grain",    "Grano de película",       _keys("grain_"), True),
     ("calib",    "Calibración de cámara",   _keys("cal_"), True),
+    ("lens",     "Corrección de lente",     _keys("lens_"), True),
     ("masks",    "Máscaras (degradados, pincel, IA)", _keys("masks"), False),
     ("crop",     "Recorte, giro y enderezado",
      _keys("crop", "straighten", "rot90", "flip_h", "flip_v"), False),

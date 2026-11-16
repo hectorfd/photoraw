@@ -20,16 +20,44 @@ class CurveWidget(QWidget):
         self.points = [[0.0, 0.0], [1.0, 1.0]]
         self.color = QColor("#e8e8e8")
         self.drag_index = None
-        self.hist = None          # histograma de luminancia (256) de la foto
+        self.selected = None      # punto elegido: se mueve con las flechas
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.hist = None          # histograma (256) del canal que se edita
         self.parametric = None    # curva de los deslizadores, o None
         self.setToolTip("Clic en la curva: añade un punto y arrástralo\n"
-                        "Doble clic o clic derecho en un punto: lo quita")
+                        "Doble clic o clic derecho en un punto: lo quita\n"
+                        "Flechas: mueven el punto elegido de a un nivel "
+                        "(con Mayús, de a diez)\n"
+                        "Supr: quita el punto elegido")
 
     def set_curve(self, points, color=None):
         self.points = [list(p) for p in points]
         if color is not None:
             self.color = QColor(color)
         self.drag_index = None
+        if self.selected is not None and self.selected >= len(self.points):
+            self.selected = None
+        self.update()
+
+    def clear_selection(self):
+        self.selected = None
+        self.update()
+
+    def add_point_at(self, x):
+        """Pone (o elige, si ya hay uno al lado) un punto en la entrada `x`,
+        sobre la curva: no cambia la foto hasta que lo muevas. Lo deja
+        elegido para subirlo o bajarlo con las flechas o arrastrando."""
+        x = min(max(float(x), 0.0), 1.0)
+        cerca = [i for i, p in enumerate(self.points) if abs(p[0] - x) < 0.03]
+        if cerca:
+            self.selected = min(cerca, key=lambda i: abs(self.points[i][0] - x))
+        else:
+            nuevo = [x, self._curve_y(x)]
+            self.points.append(nuevo)
+            self.points.sort(key=lambda p: p[0])
+            self.selected = next(i for i, p in enumerate(self.points) if p is nuevo)
+            self.curveChanged.emit([list(p) for p in self.points])
+        self.setFocus()
         self.update()
 
     def set_histogram(self, hist):
@@ -124,8 +152,24 @@ class CurveWidget(QWidget):
 
         p.setBrush(QBrush(QColor("#f0f0f0")))
         p.setPen(QPen(QColor("#1b1b1b"), 1))
-        for px, py in self.points:
-            p.drawEllipse(self._to_widget(px, py), 5, 5)
+        for i, (px, py) in enumerate(self.points):
+            if i != self.selected:
+                p.drawEllipse(self._to_widget(px, py), 5, 5)
+        if self.selected is not None and self.selected < len(self.points):
+            px, py = self.points[self.selected]
+            centro = self._to_widget(px, py)
+            # guias hasta los ejes: de que tono sale y a cual va
+            p.setPen(QPen(QColor(255, 255, 255, 70), 1, Qt.DotLine))
+            p.drawLine(centro, self._to_widget(px, 0.0))
+            p.drawLine(centro, self._to_widget(0.0, py))
+            p.setBrush(QBrush(self.color))
+            p.setPen(QPen(QColor("#ffffff"), 2))
+            p.drawEllipse(centro, 6, 6)
+            # los numeros, como en Lightroom: entrada -> salida (0..255)
+            txt = f"Entrada {round(px * 255)}  →  Salida {round(py * 255)}"
+            p.setPen(QColor("#d8d8d8"))
+            p.drawText(QRectF(ox + 6, oy + 4, w - 12, h - 8),
+                       Qt.AlignTop | Qt.AlignLeft, txt)
 
     # ---- interaccion ----
 
@@ -134,6 +178,7 @@ class CurveWidget(QWidget):
         if event.button() == Qt.RightButton:
             if idx is not None and len(self.points) > 2:
                 self.points.pop(idx)
+                self.selected = None
                 self.update()
                 self.curveChanged.emit([list(p) for p in self.points])
             return
@@ -150,7 +195,32 @@ class CurveWidget(QWidget):
             self.points.sort(key=lambda p: p[0])
             idx = next(i for i, p in enumerate(self.points) if p == [x, y])
         self.drag_index = idx
+        self.selected = idx
+        self.setFocus()
         self.update()
+
+    def keyPressEvent(self, event):
+        """Ajuste fino del punto elegido: un nivel (de 255) por pulsacion."""
+        i = self.selected
+        if i is None or i >= len(self.points):
+            return super().keyPressEvent(event)
+        paso = (10 if event.modifiers() & Qt.ShiftModifier else 1) / 255.0
+        dx = {Qt.Key_Left: -paso, Qt.Key_Right: paso}.get(event.key(), 0.0)
+        dy = {Qt.Key_Down: -paso, Qt.Key_Up: paso}.get(event.key(), 0.0)
+        if event.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            if not 0 < i < len(self.points) - 1:
+                return
+            self.points.pop(i)
+            self.selected = None
+        elif dx or dy:
+            lo = self.points[i - 1][0] + 0.02 if i > 0 else 0.0
+            hi = self.points[i + 1][0] - 0.02 if i < len(self.points) - 1 else 1.0
+            self.points[i][0] = min(max(self.points[i][0] + dx, lo), hi)
+            self.points[i][1] = min(max(self.points[i][1] + dy, 0.0), 1.0)
+        else:
+            return super().keyPressEvent(event)
+        self.update()
+        self.curveChanged.emit([list(p) for p in self.points])
 
     def mouseDoubleClickEvent(self, event):
         """Doble clic en un punto intermedio: fuera (como en Lightroom)."""
@@ -158,6 +228,7 @@ class CurveWidget(QWidget):
         if idx is not None and 0 < idx < len(self.points) - 1:
             self.points.pop(idx)
             self.drag_index = None
+            self.selected = None
             self.update()
             self.curveChanged.emit([list(p) for p in self.points])
 
@@ -306,6 +377,11 @@ class HistogramWidget(QWidget):
     @property
     def lum_hist(self):
         return self._hist_lum
+
+    def channel_hist(self, canal):
+        """Histograma de un canal: "r", "g", "b" o la luminancia."""
+        return {"r": self._hist_r, "g": self._hist_g,
+                "b": self._hist_b}.get(canal, self._hist_lum)
     
     def paintEvent(self, _event):
         pt = QPainter(self)

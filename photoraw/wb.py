@@ -215,7 +215,13 @@ _A_GAMMA = np.where(_l < 0.018, _l * 4.5,
 
 
 def apply(img, m):
-    """Aplica la matriz `m` (de `CameraColor.correction`) a la foto."""
+    """Aplica la matriz `m` (de `CameraColor.correction`) a la foto, por
+    franjas en varios nucleos (ver `engine._por_franjas`)."""
+    from photoraw import engine
+    return engine._por_franjas(_apply)(img, m)
+
+
+def _apply(img, m):
     idx = np.clip(img, 0.0, 1.0)
     idx *= _N - 1
     idx += 0.5

@@ -121,11 +121,15 @@ AI_MODELS = [
         "pelo, para ajustar cada una por separado.",
         90, face_parse.BISENET_MODEL, face_parse.BISENET_URL),
 
-    _file_model(
-        "u2net", "u2net", "Máscaras Sujeto / Fondo",
+    Model(
+        "sujeto", "IS-Net + U2-Net personas", "Máscaras Sujeto / Fondo",
         "Recorta a las personas o al objeto principal de un clic, para "
-        "editar sujeto y fondo por separado.",
-        168, masks_ai.U2NET_MODEL, masks_ai.U2NET_URL),
+        "editar sujeto y fondo por separado. Son dos modelos que se suman: "
+        "uno recorta fino cualquier sujeto y el otro no se deja a nadie "
+        "fuera.",
+        340, [masks_ai.ISNET_MODEL, masks_ai.HUMAN_MODEL, masks_ai.U2NET_MODEL],
+        installed=masks_ai.best_available,
+        download=masks_ai.download_model),
 
     _file_model(
         "lama", "LaMa", "Pincel corrector",

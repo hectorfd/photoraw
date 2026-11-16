@@ -1,10 +1,75 @@
 """Motor de procesamiento de imagen: aplica los ajustes sobre un array RGB."""
 import colorsys
 import copy
+import functools
 import math
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import cv2
+
+# --- Reparto del trabajo entre nucleos -------------------------------------
+# Casi todas las cuentas del revelado son «pixel a pixel»: lo que le pasa a
+# una fila de la foto no depende de las demas. numpy las hace en UN solo
+# nucleo; aqui la foto se parte en franjas horizontales y cada una se
+# calcula en un nucleo distinto (numpy suelta el candado de Python mientras
+# hace cuentas, asi que los hilos trabajan de verdad a la vez).
+# Medido el 2026-11-15 con los ajustes reales de IMG_4595: el revelado de la
+# vista previa tardaba 3,7 s, casi todo en estas funciones.
+FRANJAS = max(2, min(8, (os.cpu_count() or 4) // 2))
+_franjas_pool = None
+_en_franja = threading.local()
+
+
+def _por_franjas(fn):
+    """Decorador para funciones `fn(img, ...)` que trabajan fila a fila:
+    las ejecuta por franjas en varios hilos. Los argumentos que sean mapas
+    del mismo alto que la foto se parten igual; el resto pasa tal cual.
+    Si la funcion modifica `img` en el sitio, devuelve `img`; si devuelve
+    un array nuevo, junta los trozos."""
+    @functools.wraps(fn)
+    def envuelta(img, *args, **kw):
+        global _franjas_pool
+        if (not isinstance(img, np.ndarray) or img.ndim < 2
+                or img.shape[0] * img.shape[1] < 400_000
+                or getattr(_en_franja, "si", False)):
+            return fn(img, *args, **kw)     # pequena, o ya dentro de un hilo
+        h = img.shape[0]
+        cortes = np.linspace(0, h, FRANJAS + 1).astype(int)
+
+        def trozo(i):
+            _en_franja.si = True
+            try:
+                a, b = int(cortes[i]), int(cortes[i + 1])
+                parte = [x[a:b] if (isinstance(x, np.ndarray) and x.ndim >= 2
+                                    and x.shape[0] == h) else x for x in args]
+                return fn(img[a:b], *parte, **kw)
+            finally:
+                _en_franja.si = False
+
+        if _franjas_pool is None:
+            _franjas_pool = ThreadPoolExecutor(FRANJAS,
+                                               thread_name_prefix="franja")
+        try:
+            res = list(_franjas_pool.map(trozo, range(FRANJAS)))
+        except RuntimeError:
+            # el programa se esta cerrando y el grupo de hilos ya no admite
+            # trabajo: este ultimo revelado se termina en un solo nucleo
+            return fn(img, *args, **kw)
+        if not isinstance(res[0], np.ndarray) or res[0].ndim == 0:
+            return res[0]                   # un numero: igual en todas
+        if np.shares_memory(res[0], img):
+            return img                      # trabajo en el sitio
+        return np.concatenate(res, axis=0)
+    return envuelta
+
+
+@_por_franjas
+def _leer_lut(img, lut):
+    """`lut[indice de img]`: pasa la foto por una tabla, por franjas."""
+    return lut[_lut_index(img)]
 
 
 def auto_levels(img, shadow_clip=0.5, highlight_clip=0.5):
@@ -353,6 +418,8 @@ DEFAULT_EDITS = {
     "curve_r": DEFAULT_CURVE,
     "curve_g": DEFAULT_CURVE,
     "curve_b": DEFAULT_CURVE,
+    # Curva de luminosidad: mueve la luz sin tocar el color (ver _lum_curve)
+    "curve_lum": DEFAULT_CURVE,
 }
 
 # Mezclador HSL: 8 bandas de color, cada una con matiz/saturacion/luminancia
@@ -374,27 +441,41 @@ DEFAULT_EDITS.update({
 DEFAULT_EDITS.update({"profile": "standard"})
 
 # Curva base comun a TODOS los perfiles: es la interpretacion "Estandar",
-# la que saca el RAW de su linealidad y lo deja con brillo correcto.
-# MEDIDA en Camera Raw 18 (perfil Adobe Color, todo a cero) con IMG_4210:
-# cuantil a cuantil, lo que PhotoRAW abre con el perfil RAW (exposicion base
-# del DNG incluida) frente a lo que ensena Photoshop. Es fija, como la de
-# Adobe: la noche sigue oscura y cada foto conserva su exposicion
+# la que saca el RAW de su penumbra y lo deja con el brillo de una foto
+# terminada. Va de lo que abre el perfil RAW a lo que ensena la camara.
+# CALIBRADA CON 26 FOTOS (2026-11-15), no con una: la mediana, tono a tono,
+# de lo que hace el iPhone con cada RAW de la biblioteca (interior, noche,
+# sol, retrato). La anterior salia de UNA sola foto oscura (IMG_4210) y
+# levantaba todo x4: un gris medio de 0,25 acababa en 0,78 y cualquier foto
+# bien expuesta salia quemada. Esta lo deja en 0,48, y no toca ni el negro
+# ni el blanco: lo que no esta quemado en el RAW no se quema aqui.
 PROFILE_BASE_CURVE = [
-    [0.0, 0.0], [0.0039, 0.02], [0.0078, 0.027], [0.0157, 0.055],
-    [0.0235, 0.133], [0.0314, 0.196], [0.0471, 0.29], [0.0627, 0.341],
-    [0.0941, 0.455], [0.1255, 0.529], [0.1882, 0.675], [0.251, 0.78],
-    [0.3137, 0.875], [0.3765, 0.951], [0.502, 0.983], [0.6902, 0.999],
-    [1.0, 1.0]]
+    [0.0, 0.0], [0.02, 0.02], [0.06, 0.12], [0.115, 0.23], [0.2, 0.385],
+    [0.3, 0.54], [0.4, 0.66], [0.5, 0.755], [0.6, 0.835], [0.75, 0.925],
+    [0.9, 0.98], [1.0, 1.0]]
 
-# Caracter de cada perfil: curva de estilo que se aplica ENCIMA de la base
-# (no la reemplaza) y saturacion tipo vitalidad. Asi todos los perfiles son
-# variaciones del Estandar y no saltos bruscos de brillo.
+# Caracter de cada perfil, ENCIMA de la base (no la reemplaza): asi todos
+# son variaciones del Estandar y cambiar de perfil nunca es un salto de
+# brillo. Cada receta:
+#   curva   contraste propio (pivota en el gris medio: no aclara ni oscurece)
+#   sat     saturacion tipo vitalidad (refuerza menos lo ya saturado)
+#   matices saturacion extra por color [(grado, cuanto), ...] sobre la rueda
+# La base aclara canal a canal y eso apaga el color (medido: la camara trae
+# x1,3 mas croma que el RAW); por eso hasta el Estandar lleva sat > 1.
 PROFILE_RECIPES = {
-    "standard":  (None, 1.0),
-    "vivid":     ([[0.0, 0.0], [0.25, 0.225], [0.5, 0.51], [0.75, 0.79], [1.0, 1.0]], 1.22),
-    "portrait":  ([[0.0, 0.0], [0.25, 0.245], [0.5, 0.505], [0.75, 0.765], [1.0, 1.0]], 1.06),
-    "landscape": ([[0.0, 0.0], [0.25, 0.232], [0.5, 0.508], [0.75, 0.782], [1.0, 1.0]], 1.15),
-    "bw":        ([[0.0, 0.0], [0.25, 0.235], [0.5, 0.505], [0.75, 0.775], [1.0, 1.0]], 0.0),
+    "standard":  (None, 1.22, None),
+    # contraste marcado y color fuerte en todo
+    "vivid":     ([[0.0, 0.0], [0.22, 0.17], [0.5, 0.5], [0.78, 0.84], [1.0, 1.0]],
+                  1.50, None),
+    # suave: sombras abiertas, luces sin dureza, y la piel (rojo-naranja)
+    # se queda sin el empujon de color para que no salga anaranjada
+    "portrait":  ([[0.0, 0.0], [0.22, 0.24], [0.5, 0.505], [0.78, 0.775], [1.0, 1.0]],
+                  1.18, [(20.0, -0.10)]),
+    # contraste medio, verdes y azules (hojas, cielo, agua) mas vivos
+    "landscape": ([[0.0, 0.0], [0.22, 0.19], [0.5, 0.5], [0.78, 0.82], [1.0, 1.0]],
+                  1.28, [(110.0, 0.22), (215.0, 0.25)]),
+    "bw":        ([[0.0, 0.0], [0.22, 0.19], [0.5, 0.5], [0.78, 0.82], [1.0, 1.0]],
+                  0.0, None),
 }
 
 # El perfil "RAW" no tiene receta a proposito: es la AUSENCIA de todas. Con
@@ -405,6 +486,15 @@ PROFILE_RECIPES = {
 RAW_PROFILE = "raw"
 # El viejo "Plano" ocupaba esta misma casilla en el menu
 PROFILE_ALIASES = {"flat": RAW_PROFILE}
+
+# Correccion de lente a mano (ver `_lens_manual`)
+LENS_KEYS = ("lens_distortion", "lens_vignette", "lens_ca_red", "lens_ca_blue")
+DEFAULT_EDITS.update({
+    "lens_distortion": 0.0,  # -100 (corrige cojin) .. 100 (corrige barril)
+    "lens_vignette": 0.0,    # -100 (oscurece esquinas) .. 100 (las aclara)
+    "lens_ca_red": 0.0,      # -100 .. 100  franja rojo / cian
+    "lens_ca_blue": 0.0,     # -100 .. 100  franja azul / amarillo
+})
 
 # Calibracion de camara (como en Lightroom): redefine los primarios y
 # tine las sombras. Actua sobre la mezcla de canales, antes que todo lo demas
@@ -434,7 +524,8 @@ MASK_CURVE_KEY = "curve"
 MASK_ADJUST_KEYS = ("exposure", "contrast", "highlights", "shadows",
                     "whites", "blacks", "temperature", "tint",
                     "saturation", "vibrance", "clarity", "texture",
-                    "dehaze", "sharp_amount")
+                    "dehaze", "sharp_amount", "blur",
+                    "tone_map", "adaptive_contrast")
 # IA local por mascara: se mezcla el resultado IA solo en la zona de la mascara
 MASK_AI_KEYS = ("ai_denoise", "ai_face")
 
@@ -632,7 +723,10 @@ def _tone_curve_lut(exposure, contrast, shadows, highlights, whites, blacks,
     #    Ancla negros: pixel 0 sigue siendo 0
     if exposure:
         scale = 2.0 ** exposure
-        x = np.clip(x * scale, 0.0, 1.0)
+        x = x * scale
+        if exposure > 0:
+            x = _soft_shoulder(x)
+        x = np.clip(x, 0.0, 1.0)
 
     # 4. Contraste: S-curve suave desde el punto medio 0.5
     #    Positivo = mas contraste (curva mas pronunciada); negativo = menos
@@ -686,6 +780,337 @@ def _guided_self(lum, r, eps):
         a = cv2.resize(a, (w, h), interpolation=cv2.INTER_LINEAR)
         b = cv2.resize(b, (w, h), interpolation=cv2.INTER_LINEAR)
     return a * lum + b
+
+
+def _lado(img, region):
+    """Lado mayor de la foto ENTERA: los radios de los filtros van en
+    proporcion a el, para que la vista previa, el zoom y la exportacion
+    hagan lo mismo (un radio fijo en pixeles hace la mitad al exportar)."""
+    return max(region[0], region[1]) if region else max(img.shape[:2])
+
+
+@_por_franjas
+def _add_lum(img, lum, delta):
+    """Suma `delta` a la luminancia SIN tocar el color: cada pixel se
+    multiplica por lo que su luz cambia. Sumar lo mismo a los tres canales
+    (lo de antes) lavaba el color al aclarar y lo ensuciaba al oscurecer."""
+    gain = (lum + delta) / np.maximum(lum, 0.02)
+    np.clip(gain, 0.0, 4.0, out=gain)
+    img *= gain[..., None]
+    np.clip(img, 0.0, 1.0, out=img)
+    return img
+
+
+def _clarity_delta(lum, amount, lado):
+    """Claridad: contraste local en los medios tonos, respetando bordes.
+
+    Antes se restaba un desenfoque gaussiano de 30 px: alrededor de cada
+    borde fuerte (un edificio contra el cielo) dejaba un halo, y en negativo
+    era un desenfoque a secas que emborronaba la foto entera. Ahora la foto
+    se separa en zonas y relieve con el filtro guiado (no cruza los bordes):
+    en positivo crece el relieve sin halos; en negativo se alisa DENTRO de
+    cada zona y los contornos siguen nitidos (el «glow» suave de Lightroom).
+    Devuelve cuanto sumar a la luminancia."""
+    zonas = _guided_self(lum, max(3.0, 0.016 * lado), 0.006)
+    relieve = lum - zonas
+    # solo medios tonos: ni ensucia los negros ni quema los blancos
+    protege = np.clip(1.0 - (2.0 * lum - 1.0) ** 2, 0.0, 1.0)
+    # el relieve ya grande (un borde duro) se refuerza menos: sin sierra
+    relieve /= 1.0 + (np.abs(relieve) / 0.12) ** 2
+    relieve *= protege
+    relieve *= amount * (1.1 if amount > 0 else 0.75)
+    return relieve
+
+
+def _texture_delta(lum, amount, lado):
+    """Textura: el detalle de tamano medio (poros, tela, hojas, piedra).
+
+    Antes era la foto menos un desenfoque de 4 px sobre los tres canales:
+    incluia lo mas fino (el grano, que crecia como ruido) y los bordes (que
+    ganaban halo); y en negativo era un desenfoque fuerte. Ahora es una
+    BANDA: lo que hay entre el detalle fino y las formas grandes. El grano
+    queda fuera por abajo y los bordes fuertes se frenan, asi +100 saca
+    textura sin ruido y -100 suaviza la piel sin emborronar ojos ni pelo."""
+    s = lado / 2200.0
+    fino = cv2.GaussianBlur(lum, (0, 0), max(0.8 * s, 0.5))
+    grueso = cv2.GaussianBlur(lum, (0, 0), max(4.0 * s, 1.5))
+    banda = fino - grueso
+    banda /= 1.0 + (np.abs(banda) / 0.06) ** 2
+    banda *= amount * (1.5 if amount > 0 else 0.9)
+    return banda
+
+
+def _local_contrast_delta(lum, amount, lado):
+    """Contraste adaptativo: da contraste donde falta y deja en paz donde
+    ya lo hay (una fachada plana gana volumen; un borde duro no se pasa).
+
+    Antes era CLAHE (ecualizar el histograma por baldosas) y ademas estaba
+    ROTO: OpenCV da la luz en 0..100 y se trataba como 0..1, asi que la foto
+    salia casi negra. CLAHE, aun arreglado, deja manchas por baldosa y cambia
+    segun el trozo que se mire. Esto mide el contraste de cada zona y
+    refuerza en proporcion inversa."""
+    r = max(4.0, 0.03 * lado)
+    zonas = _guided_self(lum, r, 0.02)
+    relieve = lum - zonas
+    fuerza = np.sqrt(np.maximum(_guided_self(relieve * relieve, r, 1.0), 0.0))
+    # zona plana (poca fuerza) -> casi x2,2 de relieve; zona ya contrastada -> casi nada
+    gana = 0.05 / (fuerza + 0.05)
+    relieve *= gana
+    relieve *= amount * 1.6
+    protege = np.clip(1.0 - (2.0 * lum - 1.0) ** 4, 0.0, 1.0)
+    relieve *= protege
+    return relieve
+
+
+def airlight(img):
+    """Color de la neblina de una foto: el de sus zonas mas veladas (las
+    mas claras del «canal oscuro»). Se mide sobre la foto ENTERA."""
+    h, w = img.shape[:2]
+    f = max(1, max(h, w) // 500)
+    small = img[::f, ::f]
+    oscuro = cv2.erode(small.min(-1), np.ones((7, 7), np.uint8))
+    n = max(int(oscuro.size * 0.002), 8)
+    idx = np.argpartition(oscuro.ravel(), -n)[-n:]
+    a = small.reshape(-1, 3)[idx].mean(0)
+    return [float(v) for v in np.clip(a, 0.5, 1.0)]
+
+
+def _dehaze(img, amount, region=None, air=None):
+    """Borrar neblina de verdad (modelo de «canal oscuro»).
+
+    La neblina es luz blanca-azulada que se SUMA entre la camara y lo
+    lejano, mas cuanto mas lejos. Antes se restaba un gris a toda la foto y
+    se estiraba: oscurecia todo y tenia de azul el cielo, sin distinguir lo
+    cercano de lo lejano. Ahora se calcula el color de la neblina (`air`),
+    cuanta hay en cada zona (transmision, afinada con el filtro guiado para
+    que siga los contornos) y se quita solo esa: lo lejano recupera
+    contraste y color, lo cercano casi no cambia.
+
+    En negativo anade neblina con la misma logica: mas en lo que ya esta
+    velado (el fondo) que en el primer plano, no un velo plano."""
+    if air is None:
+        air = airlight(img)
+    a = np.asarray(air, np.float32)
+    lado = _lado(img, region)
+    h, w = img.shape[:2]
+    f = max(1, int(lado // 700))
+    small = img if f == 1 else cv2.resize(
+        img, (max(w // f, 1), max(h // f, 1)), interpolation=cv2.INTER_AREA)
+    # pixel a pixel, sin agrandar las zonas oscuras: agrandarlas (lo que
+    # dice el metodo original) dejaba un halo claro pegado a cada arbol
+    # contra el cielo; del suavizado se encarga el filtro de abajo
+    oscuro = np.ascontiguousarray((small / a).min(-1))
+    np.clip(oscuro, 0.0, 1.0, out=oscuro)
+    # que el mapa siga los contornos de la foto y no deje halo
+    guia = _luminance(small)
+    r = max(2.0, 0.02 * lado / f)
+    caja = (int(2 * r) | 1, int(2 * r) | 1)
+    media_g = cv2.blur(guia, caja)
+    media_o = cv2.blur(oscuro, caja)
+    cov = cv2.blur(guia * oscuro, caja) - media_g * media_o
+    var = cv2.blur(guia * guia, caja) - media_g * media_g
+    ka = cov / (var + 1e-3)
+    kb = media_o - ka * media_g
+    ka = cv2.blur(ka, caja)
+    kb = cv2.blur(kb, caja)
+    velo = np.clip(ka * guia + kb, 0.0, 1.0)
+    if f > 1:
+        velo = cv2.resize(velo, (w, h), interpolation=cv2.INTER_LINEAR)
+    if amount > 0:
+        t = np.clip(1.0 - amount * 0.80 * velo, 0.35, 1.0)[..., None]
+        img -= a
+        # lo que es MAS claro que la neblina (el cielo junto al sol, una
+        # farola) no es velo: no se estira, o se quemaria
+        np.divide(img, t, out=img, where=img < 0)
+        img += a
+        # quitar el velo oscurece (se resta luz): se devuelve parte
+        img *= 1.0 + 0.10 * amount
+    else:
+        t = (-amount * (0.25 + 0.45 * velo))[..., None]
+        img *= 1.0 - t
+        img += t * (0.5 * a + 0.5)
+    np.clip(img, 0.0, 1.0, out=img)
+    return img
+
+
+@_por_franjas
+def _saturate(img, factor):
+    """Saturacion que no se sale de gama. `factor`: 1 = igual; numero o mapa.
+
+    Antes se estiraba el color y lo que pasaba de 0 o de 255 se cortaba:
+    al cortarse un canal y los otros no, el tono cambiaba (el cielo se iba
+    a cian, la piel a naranja fosforito) y se perdia el detalle. Ahora cada
+    pixel sabe cuanto le cabe antes de tocar el limite y se acerca a el sin
+    cruzarlo: el color sube, el tono y la luz se quedan."""
+    lum = _luminance(img)[..., None]
+    img -= lum
+    if np.ndim(factor) == 0 and factor <= 1.0:
+        img *= factor
+    else:
+        y = lum[..., 0]
+        # cuanto se puede estirar el color de cada pixel antes de que un
+        # canal toque el blanco (por arriba) o el negro (por abajo)
+        # (maximo y minimo canal a canal: `img.max(-1)` es 5 veces mas lento)
+        r, g, b = img[..., 0], img[..., 1], img[..., 2]
+        arriba = np.maximum(np.maximum(r, g), b)
+        abajo = np.minimum(np.minimum(r, g), b)
+        np.maximum(arriba, 1e-5, out=arriba)
+        np.minimum(abajo, -1e-5, out=abajo)
+        cabe = (1.0 - y) / arriba
+        np.minimum(cabe, y / -abajo, out=cabe)
+        np.maximum(cabe, 1.0, out=cabe)
+        f = np.array(np.broadcast_to(np.asarray(factor, np.float32), cabe.shape))
+        # hasta el 70 % de lo que cabe, tal cual; de ahi en adelante se
+        # acerca al limite cada vez mas despacio y nunca lo cruza. La cuenta
+        # cara solo se hace en los pixeles que llegan a ese tramo
+        m = f > 0.7 * cabe
+        if m.any():
+            c = cabe[m]
+            resto = 0.3 * c
+            f[m] = 0.7 * c + resto * (1.0 - np.exp(-(f[m] - 0.7 * c) / resto))
+        img *= f[..., None]
+    img += lum
+    np.clip(img, 0.0, 1.0, out=img)
+    return img
+
+
+@_por_franjas
+def _sat_factor(img, sat, vib):
+    """Cuanto estirar el color de cada pixel con Saturacion (`sat`) y
+    Vitalidad (`vib`), las dos en -1..1. Numero o mapa, para `_saturate`."""
+    factor = 1.0 + sat
+    if vib:
+        # vitalidad: empuja mas lo apagado que lo ya intenso...
+        current = img.max(-1) - img.min(-1)
+        v = vib * (1.0 - np.clip(current * 2.0, 0.0, 1.0))
+        if vib > 0:
+            # ...y cuida la piel: en los tonos carne (naranja-rojizo)
+            # sube la mitad, para que una cara no acabe anaranjada
+            rr, gg, bb = img[..., 0], img[..., 1], img[..., 2]
+            piel = (np.clip((rr - gg) * 6.0, 0.0, 1.0)
+                    * np.clip((gg - bb) * 6.0, 0.0, 1.0))
+            v *= 1.0 - 0.5 * piel
+        factor = np.maximum(factor + v, 0.0)
+    return factor
+
+
+_DISCOS = {}
+
+
+def _disco(r):
+    """Nucleo en forma de disco (la abertura de un objetivo), de radio `r`
+    pixeles, con el borde suavizado."""
+    r = round(float(r), 1)
+    k = _DISCOS.get(r)
+    if k is None:
+        n = int(np.ceil(r))
+        yy, xx = np.mgrid[-n:n + 1, -n:n + 1].astype(np.float32)
+        k = np.clip(r + 0.5 - np.sqrt(xx * xx + yy * yy), 0.0, 1.0)
+        k /= k.sum()
+        if len(_DISCOS) > 64:
+            _DISCOS.clear()
+        _DISCOS[r] = k
+    return k
+
+
+def _lens_blur(img, wmap, amount, lado):
+    """Desenfoque de objetivo dentro de una mascara. Devuelve la foto
+    desenfocada (la mezcla con el peso la hace quien llama).
+
+    No es un gaussiano: es el disco de una abertura, y se hace en luz
+    lineal, que es lo que pasa en un objetivo de verdad -- los puntos de
+    luz se abren en circulos brillantes en vez de apagarse en una mancha
+    gris. Y solo se mezclan entre si los pixeles DE LA MASCARA: al
+    desenfocar un fondo, el color de la persona no se derrama alrededor
+    de su silueta (el halo tipico de un desenfoque hecho a lo bruto).
+
+    `amount` 0..1; a 1 el circulo mide un 1,6 % del lado de la foto."""
+    r = amount * 0.016 * lado
+    if r < 0.4:
+        return img.copy()
+    h, w = img.shape[:2]
+    # con radios grandes se trabaja en pequeno: el resultado es borroso de
+    # por si y un disco de 40 px sobre la foto entera tardaria segundos
+    f = max(1, int(r // 3))
+    lin = np.power(np.clip(img, 0.0, 1.0), 2.2)
+    peso = np.maximum(wmap, 1e-3).astype(np.float32)
+    lin *= peso[..., None]
+    if f > 1:
+        tam = (max(w // f, 1), max(h // f, 1))
+        lin = cv2.resize(lin, tam, interpolation=cv2.INTER_AREA)
+        peso = cv2.resize(peso, tam, interpolation=cv2.INTER_AREA)
+    k = _disco(r / f)
+    lin = cv2.filter2D(lin, -1, k, borderType=cv2.BORDER_REFLECT)
+    peso = cv2.filter2D(peso, -1, k, borderType=cv2.BORDER_REFLECT)
+    lin /= np.maximum(peso, 1e-4)[..., None]
+    if f > 1:
+        lin = cv2.resize(lin, (w, h), interpolation=cv2.INTER_LINEAR)
+    np.clip(lin, 0.0, 1.0, out=lin)
+    return np.power(lin, 1.0 / 2.2).astype(np.float32)
+
+
+@_por_franjas
+def _enfocar(img, blur, mask, amount, thr):
+    """Suma a la foto su detalle fino (foto menos `blur`), en el sitio.
+    `thr`: umbral que se resta al detalle (frena el ruido); `mask`: mapa de
+    bordes 0..1 o None. Aparte y por franjas: a resolucion completa estas
+    cuentas eran un segundo entero en un solo nucleo."""
+    high = img - blur
+    if thr > 0:
+        mag = np.abs(high)
+        mag -= thr
+        np.maximum(mag, 0.0, out=mag)
+        np.copysign(mag, high, out=high)
+    if mask is not None:
+        high *= mask[..., None]
+    high *= amount
+    img += high
+    np.clip(img, 0.0, 1.0, out=img)
+    return img
+
+
+@_por_franjas
+def _soft_shoulder(x, codo=0.80):
+    """Hombro de las luces: lo que al subir la exposicion pasaria de blanco
+    se va acercando a el en curva, en vez de cortarse en seco (que deja
+    manchas blancas planas con el borde duro)."""
+    alto = 1.0 - codo
+    return np.where(x > codo, 1.0 - alto * np.exp(-(x - codo) / alto), x)
+
+
+def _guided(guia, mapa, r, eps):
+    """Suaviza `mapa` siguiendo los contornos de `guia` (filtro guiado
+    cruzado): dentro de una cara o de un cielo lo deja parejo, y en el
+    borde con otra cosa corta en seco.
+
+    `mapa` puede venir ya a menor tamano que `guia` (se calcula mas rapido
+    y no pierde nada, es suave): las cuentas se hacen a ese tamano y el
+    resultado sale al de la guia, con los bordes de ella. `r` va en pixeles
+    de la guia."""
+    h, w = guia.shape
+    if mapa.shape == guia.shape:
+        f = max(1, int(r // 4))
+        if f > 1:
+            tam = (max(w // f, 1), max(h // f, 1))
+            g = cv2.resize(guia, tam, interpolation=cv2.INTER_AREA)
+            m = cv2.resize(mapa, tam, interpolation=cv2.INTER_AREA)
+        else:
+            g, m = guia, mapa
+    else:
+        f = w / mapa.shape[1]
+        g = cv2.resize(guia, (mapa.shape[1], mapa.shape[0]),
+                       interpolation=cv2.INTER_AREA)
+        m = mapa
+    k = 2 * max(1, int(round(r / f))) + 1
+    box = lambda x: cv2.boxFilter(x, -1, (k, k), borderType=cv2.BORDER_REFLECT)
+    mg, mm = box(g), box(m)
+    a = (box(g * m) - mg * mm) / (box(g * g) - mg * mg + eps)
+    b = mm - a * mg
+    a, b = box(a), box(b)
+    if a.shape != guia.shape:
+        a = cv2.resize(a, (w, h), interpolation=cv2.INTER_LINEAR)
+        b = cv2.resize(b, (w, h), interpolation=cv2.INTER_LINEAR)
+    return a * guia + b
 
 
 def _chroma_nr(ycc, amount, region=None):
@@ -822,6 +1247,77 @@ def _build_channel_luts(e):
     return [lut.astype(np.float32) for lut in luts]
 
 
+def _lum_curve(img, points):
+    """Curva de LUMINOSIDAD: cambia cuanta luz tiene cada pixel y deja su
+    color como estaba. La curva RGB actua canal a canal, y una S de contraste
+    ahi tambien sube la saturacion (la piel se pone naranja); esta no.
+
+    Cada pixel se multiplica por lo que su luminancia sube o baja, asi la
+    proporcion entre rojo, verde y azul (el color) no cambia. Si al aclarar
+    algun canal se sale del blanco, el pixel se acerca a su gris lo justo
+    para caber: pierde un poco de color en vez de torcer el tono."""
+    lut = pchip_lut(points, LUT_N).astype(np.float32)
+    y = np.clip(_luminance(img), 0.0, 1.0)
+    return _set_lum(img, y, _leer_lut(y, lut))
+
+
+@_por_franjas
+def _set_lum(img, y, y2):
+    """Lleva la luminancia de cada pixel de `y` a `y2` conservando su color
+    (la proporcion entre canales). Si al aclarar algun canal se saldria del
+    blanco, el pixel se acerca a su gris lo justo para caber."""
+    gain = y2 / np.maximum(y, 1e-4)
+    # en el negro casi puro no hay proporcion fiable (es ruido): ahi se suma
+    np.minimum(gain, 8.0, out=gain)
+    resto = np.maximum(y2 - y * gain, 0.0)
+    img *= gain[..., None]
+    img += resto[..., None]
+    mx = img.max(-1)
+    pasa = mx > 1.0
+    if pasa.any():
+        k = np.ones_like(mx)
+        k[pasa] = (1.0 - y2[pasa]) / np.maximum(mx[pasa] - y2[pasa], 1e-6)
+        img -= y2[..., None]
+        img *= np.clip(k, 0.0, 1.0)[..., None]
+        img += y2[..., None]
+    np.clip(img, 0.0, 1.0, out=img)
+    return img
+
+
+def curve_input_at(edits, key, rgb):
+    """En que punto del eje horizontal de la curva `key` cae un pixel de la
+    foto YA revelada (`rgb`, tres valores 0..1). Sirve para «apuntar en la
+    foto»: haces clic en una zona y el punto nace en su sitio de la curva.
+
+    Es aproximado a proposito: deshace las curvas (lo que mas mueve el
+    tono) y da por buenos los pasos de despues (saturacion, HSL, efectos)."""
+    e = {**DEFAULT_EDITS, **edits}
+    rgb = np.clip(np.asarray(rgb, np.float64), 0.0, 1.0)
+    grid = np.linspace(0.0, 1.0, LUT_N)
+
+    def inv(lut, v):
+        lut = np.maximum.accumulate(np.asarray(lut, np.float64))
+        return float(np.interp(v, lut, grid))
+
+    lumw = np.array([0.2126, 0.7152, 0.0722])
+    y_out = float(rgb @ lumw)
+    lum_lut = pchip_lut(e["curve_lum"], LUT_N)
+    if key == "curve_lum":
+        return inv(lum_lut, y_out)
+    # antes de la curva de luminosidad, el pixel tenia otra luz
+    if e["curve_lum"] != DEFAULT_CURVE and y_out > 1e-4:
+        rgb = np.clip(rgb * (inv(lum_lut, y_out) / y_out), 0.0, 1.0)
+    rgb_lut = pchip_lut(e["curve_rgb"], LUT_N)
+    chan = {"curve_r": 0, "curve_g": 1, "curve_b": 2}
+    # entrada de la curva de cada canal = salida de la curva RGB
+    antes = [inv(pchip_lut(e[k], LUT_N), rgb[i]) for k, i in chan.items()]
+    if key in chan:
+        return antes[chan[key]]
+    # curva RGB: se deshace tambien ella; el tono es la luz del pixel
+    return float(np.array([inv(rgb_lut, v) for v in antes]) @ lumw)
+
+
+@_por_franjas
 def _luminance(img):
     return img[..., 0] * 0.2126 + img[..., 1] * 0.7152 + img[..., 2] * 0.0722
 
@@ -876,11 +1372,76 @@ def _inscribed_rect(w, h, angle_rad):
     return wr, hr
 
 
+def _lens_manual(img, e):
+    """Correccion de lente a mano, sobre el fotograma entero (antes de
+    girar o recortar: los defectos de un objetivo van desde el CENTRO de la
+    toma). Devuelve `img` tal cual si no hay nada que corregir.
+
+    - Distorsion: las lineas rectas que el objetivo curva. En positivo
+      endereza el «barril» (lineas abombadas hacia fuera, tipico de un gran
+      angular); en negativo, el «cojin» (hundidas hacia dentro, tipico de un
+      tele). El encuadre siempre queda lleno, sin esquinas vacias.
+    - Vinetado: aclara (o oscurece) las esquinas, en luz de verdad.
+    - Aberracion cromatica: las franjas de color en los bordes con mucho
+      contraste, que salen porque el objetivo amplia un pelo mas un color
+      que otro. Se corrige reescalando el canal rojo y el azul.
+
+    Sirve tambien para los mapas de las mascaras IA (una sola capa): a esos
+    solo les toca la distorsion, para que sigan casando con la foto."""
+    dist = float(e.get("lens_distortion", 0.0)) / 100.0
+    es_foto = img.ndim == 3 and img.shape[2] == 3
+    vig = float(e.get("lens_vignette", 0.0)) / 100.0 if es_foto else 0.0
+    car = float(e.get("lens_ca_red", 0.0)) / 100.0 if es_foto else 0.0
+    cab = float(e.get("lens_ca_blue", 0.0)) / 100.0 if es_foto else 0.0
+    if not (dist or vig or car or cab):
+        return img
+    h, w = img.shape[:2]
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+    diag = math.hypot(cx, cy)
+    xs = (np.arange(w, dtype=np.float32) - cx) / diag
+    ys = (np.arange(h, dtype=np.float32) - cy) / diag
+    r2 = ys[:, None] ** 2 + xs[None, :] ** 2      # 0 en el centro, 1 en la esquina
+
+    if dist or car or cab:
+        # de que punto de la toma sale cada pixel del resultado
+        a = -0.22 * dist
+        factor = (1.0 + a * r2) / max(1.0 + a, 1.0)
+        interp = (cv2.INTER_LINEAR if img.dtype.kind == "f"
+                  else cv2.INTER_NEAREST)
+
+        def traer(capa, escala):
+            f = factor * escala if escala != 1.0 else factor
+            mx = (f * xs[None, :] * diag + cx).astype(np.float32)
+            my = (f * ys[:, None] * diag + cy).astype(np.float32)
+            return cv2.remap(capa, mx, my, interp,
+                             borderMode=cv2.BORDER_REPLICATE)
+
+        src = np.ascontiguousarray(img)
+        if car or cab:
+            # +-100 = el canal se reescala un 0,4 % (unos 8 px en la
+            # esquina de una foto de 12 MP)
+            img = np.dstack([traer(src[..., 0], 1.0 + 0.004 * car),
+                             traer(src[..., 1], 1.0),
+                             traer(src[..., 2], 1.0 + 0.004 * cab)])
+        else:
+            img = traer(src, 1.0)
+
+    if vig:
+        # +100 aclara la esquina x2,5 en luz lineal (1,3 pasos); en negativo
+        # la oscurece lo mismo. La foto ya lleva gamma: se eleva a 1/2,2
+        g = 1.0 + 1.5 * abs(vig) * r2 * (0.4 + 0.6 * r2)
+        g = np.power(g, (1.0 if vig > 0 else -1.0) / 2.2).astype(np.float32)
+        img = img * g[..., None]
+        np.clip(img, 0.0, 1.0, out=img)
+    return img
+
+
 def _apply_geometry(base, e):
-    """Giros de 90, volteos, enderezado y recorte. Devuelve siempre una copia."""
+    """Correccion de lente, giros de 90, volteos, enderezado y recorte.
+    Devuelve siempre una copia."""
     if e.get("_skip_geometry"):
         return base.copy()
-    img = base
+    img = _lens_manual(base, e)
     k = int(e.get("rot90", 0)) % 4
     if k:
         img = np.rot90(img, -k)  # sentido horario
@@ -915,25 +1476,72 @@ def _apply_geometry(base, e):
     return out
 
 
-def _rasterize_mask_strokes(strokes, h, w):
-    """Trazos normalizados -> mapa de peso 0..1 con borde suavizado.
-    Cada trazo puede llevar un tercer elemento -1: borra (quita) en vez
-    de anadir. Se aplican en orden."""
-    m8 = np.zeros((h, w), np.uint8)
+def _paint_strokes(m, strokes, h, w):
+    """Pinta trazos de pincel sobre el mapa de peso `m` (float 0..1, se
+    modifica y se devuelve), en el orden en que se dieron.
+
+    Cada trazo es [radio, puntos, signo, dureza, flujo]; los tres ultimos
+    son opcionales (los trazos guardados antes de 2026-11-15 no los traen
+    y se pintan como entonces: borde casi duro, a tope).
+      signo   +1 anade, -1 quita
+      dureza  0..1  1 = borde nitido; 0 = se desvanece desde el centro
+      flujo   0..1  cuanto pone (o quita) cada pasada; por debajo de 1 las
+                    pasadas se ACUMULAN, como un pincel de verdad
+    Cada trazo se pinta solo en su recuadro, asi que una mascara con muchos
+    trazos no cuesta un desenfoque de la foto entera por cada uno."""
     scale = max(h, w)
     for stroke in strokes:
         radius, points = stroke[0], stroke[1]
-        value = 0 if (len(stroke) > 2 and stroke[2] < 0) else 255
-        thickness = max(int(radius * scale * 2), 3)
-        pts = np.array([[int(x * w), int(y * h)] for x, y in points], np.int32)
-        if len(pts) == 1:
-            cv2.circle(m8, tuple(pts[0]), max(thickness // 2, 2), value, -1)
+        quita = len(stroke) > 2 and stroke[2] < 0
+        dureza = float(stroke[3]) if len(stroke) > 3 else None
+        flujo = float(np.clip(stroke[4], 0.0, 1.0)) if len(stroke) > 4 else 1.0
+        r = max(radius * scale, 1.0)
+        if dureza is None:
+            nucleo, sigma = r, max(scale * 0.003, 2.0)
         else:
-            cv2.polylines(m8, [pts], False, value, thickness=thickness,
-                          lineType=cv2.LINE_8)
-    soft = cv2.GaussianBlur(m8.astype(np.float32) / 255.0,
-                            (0, 0), max(scale * 0.003, 2.0))
-    return np.clip(soft, 0.0, 1.0)
+            blando = 1.0 - float(np.clip(dureza, 0.0, 1.0))
+            # a dureza 0 el centro sigue llegando al 100 % (medido: 0,95)
+            # y el borde se va apagando hasta un poco mas alla del circulo
+            nucleo = r * (1.0 - 0.5 * blando)
+            sigma = max(r * 0.25 * blando, 0.6)
+        pts = np.array([[int(x * w), int(y * h)] for x, y in points], np.int32)
+        if len(pts) == 0:
+            continue
+        mar = int(np.ceil(r + 3.0 * sigma)) + 2
+        x0 = max(int(pts[:, 0].min()) - mar, 0)
+        y0 = max(int(pts[:, 1].min()) - mar, 0)
+        x1 = min(int(pts[:, 0].max()) + mar + 1, w)
+        y1 = min(int(pts[:, 1].max()) + mar + 1, h)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        # un borde blando no tiene detalle fino: se pinta en pequeno y se
+        # amplia (un trazo largo y blando costaba un desenfoque enorme)
+        f = max(1, int(sigma // 2))
+        rw, rh = max((x1 - x0) // f, 1), max((y1 - y0) // f, 1)
+        roi = np.zeros((rh, rw), np.uint8)
+        loc = ((pts - np.array([x0, y0], np.int32)) / f).astype(np.int32)
+        grosor = max(int(round(nucleo * 2 / f)), 1)
+        if len(loc) == 1:
+            cv2.circle(roi, (int(loc[0][0]), int(loc[0][1])),
+                       max(grosor // 2, 1), 255, -1, lineType=cv2.LINE_AA)
+        else:
+            cv2.polylines(roi, [loc], False, 255, thickness=grosor,
+                          lineType=cv2.LINE_AA)
+        s = cv2.GaussianBlur(roi.astype(np.float32) / 255.0, (0, 0), sigma / f)
+        if f > 1:
+            s = cv2.resize(s, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR)
+        s *= flujo
+        zona = m[y0:y1, x0:x1]
+        if quita:
+            zona *= 1.0 - s
+        else:
+            zona += (1.0 - zona) * s
+    return np.clip(m, 0.0, 1.0, out=m)
+
+
+def _rasterize_mask_strokes(strokes, h, w):
+    """Trazos normalizados -> mapa de peso 0..1 (ver `_paint_strokes`)."""
+    return _paint_strokes(np.zeros((h, w), np.float32), strokes, h, w)
 
 
 def _apply_refine(wmap, strokes, h, w):
@@ -941,17 +1549,7 @@ def _apply_refine(wmap, strokes, h, w):
     QUITAN (-1) zonas sobre el mapa ya calculado, en el orden pintado."""
     if not strokes:
         return wmap
-    sign_of = lambda s: -1 if (len(s) > 2 and s[2] < 0) else 1
-    i, n = 0, len(strokes)
-    while i < n:
-        sign = sign_of(strokes[i])
-        group = []
-        while i < n and sign_of(strokes[i]) == sign:
-            group.append((strokes[i][0], strokes[i][1]))
-            i += 1
-        m = _rasterize_mask_strokes(group, h, w)
-        wmap = np.clip(wmap + m if sign > 0 else wmap - m, 0.0, 1.0)
-    return wmap
+    return _paint_strokes(np.array(wmap, np.float32), strokes, h, w)
 
 
 def _poly_weight(mask, h, w):
@@ -1200,6 +1798,15 @@ def _mask_recipe(sub, wmap, a, region=None, draft=False):
     `draft`: borrador al arrastrar (se omite la limpieza de ruido)."""
     wc = wmap[..., None]
 
+    # 0. Desenfoque de objetivo: lo primero, sobre la foto tal cual, para
+    # que el resto de ajustes de la mascara actuen ya sobre lo desenfocado
+    blur = a.get("blur", 0.0) / 100.0
+    if blur > 0:
+        borroso = _lens_blur(sub, wmap, blur, _lado(sub, region))
+        borroso -= sub
+        borroso *= wc
+        sub += borroso
+
     # 1. Tono: exposicion, contraste, blancos y negros forman UNA curva, y
     # Luces y Sombras van por zonas (`_local_tones`), igual que arriba. Antes
     # Luces y Sombras de la mascara iban dentro de la curva, canal a canal:
@@ -1208,8 +1815,12 @@ def _mask_recipe(sub, wmap, a, region=None, draft=False):
     # de color (27 frente a 50) y agrisaba la cara.
     tone = {k: a.get(k, 0.0) for k in ("exposure", "contrast", "highlights",
                                        "shadows", "whites", "blacks")}
-    zonas = tone["shadows"] or tone["highlights"]
-    if any(tone.values()):
+    # Mapeo tonal: como en el panel general, se suma a Sombras y Luces
+    tm = a.get("tone_map", 0.0) / 100.0
+    sombras = float(np.clip(tone["shadows"] / 100.0 + 0.65 * tm, -1.0, 1.0))
+    luces = float(np.clip(tone["highlights"] / 100.0 - 0.65 * tm, -1.0, 1.0))
+    zonas = sombras or luces
+    if any(tone.values()) or tm:
         curva = any(tone[k] for k in ("exposure", "contrast", "whites", "blacks"))
         if curva:
             lut = _tone_curve_lut(exposure=tone["exposure"] / EXPOSURE_GAMMA,
@@ -1221,10 +1832,9 @@ def _mask_recipe(sub, wmap, a, region=None, draft=False):
         else:
             toned = sub.copy()
         if zonas:
-            toned, levante = _local_tones(toned, tone["shadows"] / 100.0,
-                                          tone["highlights"] / 100.0, region)
+            toned, levante = _local_tones(toned, sombras, luces, region)
             np.clip(toned, 0.0, 1.0, out=toned)
-            if tone["shadows"] > 0 and not draft:
+            if sombras > 0 and not draft:
                 toned = _shadow_chroma_nr(toned, levante, region)
         toned -= sub
         toned *= wc
@@ -1249,55 +1859,40 @@ def _mask_recipe(sub, wmap, a, region=None, draft=False):
     if tint:
         sub[..., 1] *= 1.0 - 0.20 * tint * wmap
 
-    # 3. Neblina: quitarla en la zona (o anadirla, en negativo)
+    # 3. Neblina: la misma herramienta del panel general, en la zona
     dh = a.get("dehaze", 0.0) / 100.0
     if dh:
-        if dh > 0:
-            small = cv2.resize(sub, None, fx=0.25, fy=0.25,
-                               interpolation=cv2.INTER_AREA)
-            dark = cv2.GaussianBlur(small.min(axis=-1), (0, 0), 15 * 0.25)
-            dark = cv2.resize(dark, (sub.shape[1], sub.shape[0]),
-                              interpolation=cv2.INTER_LINEAR)
-            t = np.clip(dh * 0.7 * dark, 0.0, 0.9)[..., None]
-            out = np.clip((sub - t) / (1.0 - t), 0.0, 1.0)
-        else:
-            k = -dh * 0.5
-            out = sub * (1.0 - k) + k
+        np.clip(sub, 0.0, 1.0, out=sub)
+        out = _dehaze(sub.copy(), dh, region)
         out -= sub
         out *= wc
         sub += out
 
-    # 4. Color
+    # 4. Color: saturacion y vitalidad sin salirse de gama, como arriba
     s = a.get("saturation", 0.0) / 100.0
     vib = a.get("vibrance", 0.0) / 100.0
     if s or vib:
-        lum = _luminance(sub)[..., None]
-        factor = 1.0 + s
-        if vib:
-            current = sub.max(-1) - sub.min(-1)
-            factor = factor + vib * (1.0 - np.clip(current * 2.0, 0.0, 1.0))
-            factor = factor[..., None]
-        # lum + (sub - lum) * factor, pero solo lo que marque el peso
-        sub -= lum
-        sub *= 1.0 + (factor - 1.0) * wc
-        sub += lum
+        np.clip(sub, 0.0, 1.0, out=sub)
+        factor = _sat_factor(sub, s, vib)
+        _saturate(sub, np.maximum(1.0 + (factor - 1.0) * wmap, 0.0))
+
+    # 4b. Contraste adaptativo: volumen donde la zona esta plana
+    ac = a.get("adaptive_contrast", 0.0) / 100.0
+    if ac > 0:
+        np.clip(sub, 0.0, 1.0, out=sub)
+        lum = np.ascontiguousarray(_luminance(sub))
+        _add_lum(sub, lum,
+                 _local_contrast_delta(lum, ac, _lado(sub, region)) * wmap)
 
     # 5. Detalle (los mismos filtros del panel Detalle, en la zona)
     clarity = a.get("clarity", 0.0) / 100.0
     if clarity:
-        lum = _luminance(sub)
-        detail = lum - cv2.GaussianBlur(lum, (0, 0), 30.0)
-        protect = np.clip(1.0 - (2.0 * lum - 1.0) ** 2, 0.0, 1.0)
-        detail *= protect
-        detail *= clarity * 0.6
-        sub += (detail * wmap)[..., None]
+        lum = np.ascontiguousarray(_luminance(sub))
+        _add_lum(sub, lum, _clarity_delta(lum, clarity, _lado(sub, region)) * wmap)
     tex = a.get("texture", 0.0) / 100.0
     if tex:
-        blur = cv2.GaussianBlur(sub, (0, 0), 4.0)
-        np.subtract(sub, blur, out=blur)
-        blur *= tex * 0.9
-        blur *= wc
-        sub += blur
+        lum = np.ascontiguousarray(_luminance(sub))
+        _add_lum(sub, lum, _texture_delta(lum, tex, _lado(sub, region)) * wmap)
     sharp = a.get("sharp_amount", 0.0) / 100.0
     if sharp:
         high = sub - cv2.GaussianBlur(sub, (0, 0), 1.0)
@@ -1342,6 +1937,24 @@ def _apply_masks(img, e, ai_masks=None, region=None):
     return img
 
 
+def _profile_hue_gain(img, matices):
+    """Saturacion extra por matiz: cuanto se refuerza (o frena) cada pixel
+    segun su color. Campanas de 35 grados alrededor de cada matiz pedido;
+    los grises y lo casi negro no tienen matiz fiable y se quedan fuera."""
+    mx, mn = img.max(-1), img.min(-1)
+    hue = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)[..., 0]
+    grados = np.arange(361, dtype=np.float32)
+    tabla = np.zeros(361, np.float32)
+    for centro, cuanto in matices:
+        d = np.abs((grados - centro + 180.0) % 360.0 - 180.0)
+        tabla += cuanto * np.exp(-(d / 35.0) ** 2)
+    gain = tabla[np.clip(hue, 0.0, 360.0).astype(np.int16)]
+    gain *= _smoothstep((mx - mn) / 0.10)
+    gain *= _smoothstep(mx / 0.08)
+    return gain
+
+
+@_por_franjas
 def _apply_profile(img, name, base_lut=None):
     """Interpretacion base del RAW. Todos los perfiles parten de la misma
     curva base (la del Estandar) y le suman su caracter encima, para que
@@ -1353,7 +1966,7 @@ def _apply_profile(img, name, base_lut=None):
     recipe = PROFILE_RECIPES.get(name)
     if recipe is None:
         return img
-    style, sat = recipe
+    style, sat, matices = recipe
 
     # base y estilo se componen en una sola tabla: estilo(base(x))
     if base_lut is not None:
@@ -1363,24 +1976,28 @@ def _apply_profile(img, name, base_lut=None):
     if style is not None:
         slut = pchip_lut(style, LUT_N).astype(np.float32)
         lut = slut[(lut * (LUT_N - 1) + 0.5).astype(np.uint16)]
-    # canal a canal, como Camera Raw: con la curva fija medida ahi (ver
-    # PROFILE_BASE_CURVE) el color de la piel sale igual que en Photoshop
-    # (a 6,3 b 4,6 frente a 6,7 / 4,4 en IMG_4210). Conservar la proporcion
-    # entre canales se probo y la dejaba naranja
+    # canal a canal, como Camera Raw: no tuerce el tono de la piel.
+    # Conservar la proporcion entre canales se probo y la dejaba naranja
     img = lut[_lut_index(img)]
 
     if name == "bw":
-        lum = np.clip(_luminance(img), 0.0, 1.0).astype(np.float32)
+        # mezcla de canales tipo pelicula pancromatica con filtro amarillo
+        # suave: el cielo baja un poco y la piel queda luminosa
+        lum = img @ np.array([0.34, 0.56, 0.10], np.float32)
+        np.clip(lum, 0.0, 1.0, out=lum)
         return np.repeat(lum[..., None], 3, axis=2)
 
-    if sat != 1.0:
-        # al estilo vitalidad: refuerza menos lo ya saturado (cuida la piel)
+    if sat != 1.0 or matices:
+        # al estilo vitalidad: refuerza menos lo ya saturado (cuida la piel
+        # y evita que un color intenso se salga de gama)
         lum = _luminance(img)[..., None]
         rango = np.clip((img.max(-1) - img.min(-1)) * 1.5, 0.0, 1.0)
-        factor = 1.0 + (sat - 1.0) * (1.0 - rango)[..., None]
+        factor = 1.0 + (sat - 1.0) * (1.0 - rango)
+        if matices:
+            factor += _profile_hue_gain(img, matices) * (1.0 - 0.5 * rango)
         # img viene de leer la tabla, asi que es nuestro y se puede pisar
         img -= lum
-        img *= factor
+        img *= factor[..., None]
         img += lum
         np.clip(img, 0.0, 1.0, out=img)
     return img
@@ -1429,8 +2046,26 @@ def _smoothstep(x):
     return out
 
 
-def _apply_hsl(img, e):
-    """Mezclador HSL por bandas de color + ajuste de color de punto."""
+def _apply_hsl(img, e, region=None):
+    """Mezclador de color por bandas + color de punto.
+
+    Rehecho (2026-11-15) porque Luminancia era inservible: se hacia subiendo
+    o bajando el «valor» HSV pixel a pixel, y
+      - el matiz de cada pixel lleva ruido, asi que unos pixeles del cielo
+        entraban en «azul» y sus vecinos no: bajar Azul lo llenaba de grano;
+      - cualquier piel entraba entera en «naranja»: +100 dejaba las caras
+        como mascaras blancas y -100 negras, con el borde recortado;
+      - un color ya intenso no podia aclararse (su valor ya era 1) y uno
+        palido se quemaba.
+    Ahora son tres pasos separados:
+      1. QUE pixeles toca cada banda se decide sobre el color SUAVIZADO de
+         la foto (sin el ruido), y cuenta cuanto color tiene cada pixel: lo
+         palido se mueve poco, lo intenso entero. Sale un mapa continuo.
+      2. Matiz gira el color y le devuelve su luz (girar a amarillo ya no
+         aclara, ni a azul oscurece).
+      3. Saturacion sin salirse de gama y Luminancia como luz de verdad
+         (multiplica, con hombro: no quema ni empasta), las dos conservando
+         el tono."""
     band_vals = [(e[f"hsl_{b}_h"], e[f"hsl_{b}_s"], e[f"hsl_{b}_l"])
                  for b in HSL_BANDS]
     has_mix = any(v for triple in band_vals for v in triple)
@@ -1439,18 +2074,38 @@ def _apply_hsl(img, e):
     if not (has_mix or has_pc):
         return img
 
-    # el clip ya devuelve float32: un astype aqui solo duplicaria la foto
-    hsv = cv2.cvtColor(np.clip(img, 0.0, 1.0), cv2.COLOR_RGB2HSV)
-    h, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    # los grises y los pixeles casi negros no tienen matiz fiable: se protegen
-    w_base = _smoothstep(s / 0.18) * _smoothstep(v / 0.08)
+    np.clip(img, 0.0, 1.0, out=img)
+    # 1. el mapa: matiz y cantidad de color de la foto sin su ruido
+    lado = _lado(img, region)
+    # a tamano reducido (la foto entera a ~500 px de lado): reducir ya
+    # promedia el ruido, y los mapas son suaves, no necesitan mas
+    h, w = img.shape[:2]
+    f = max(1, int(round(lado / 500.0)))
+    small = img if f == 1 else cv2.resize(
+        img, (max(w // f, 1), max(h // f, 1)), interpolation=cv2.INTER_AREA)
+    guia = cv2.cvtColor(cv2.GaussianBlur(small, (0, 0), 0.7), cv2.COLOR_RGB2HSV)
+    hg, sg, vg = guia[..., 0], guia[..., 1], guia[..., 2]
+    # grises y casi negros no tienen matiz fiable; y cuanto mas color, mas
+    # efecto (una pared crema no es «naranja» igual que una naranja)
+    w_base = _smoothstep((sg - 0.03) / 0.30) * _smoothstep(vg / 0.08)
+    lum_guia = np.ascontiguousarray(_luminance(img))
 
+    def parejo(mapa):
+        # Una cara no tiene UN color: va del rojizo de la mejilla al
+        # amarillento de la frente, y cada pixel caia en una mezcla distinta
+        # de bandas -> la piel salia a manchas. El mapa se alisa dentro de
+        # cada zona (siguiendo los contornos de la foto, sin derramarse)
+        return _guided(lum_guia, mapa, max(3.0, 0.012 * lado), 0.004)
+
+    dh = np.zeros_like(hg)     # giro de matiz, en grados
+    ds = np.zeros_like(hg)     # saturacion, -1..1
+    dl = np.zeros_like(hg)     # luminancia, -1..1
     if has_mix:
         # interpolacion alrededor de la rueda: cada pixel mezcla las dos
         # bandas vecinas segun su matiz. Tabla de 361 grados + indexado
         # directo (interpolar por pixel es ~30x mas lento)
         xs = [HSL_CENTERS[-1] - 360.0] + HSL_CENTERS + [HSL_CENTERS[0] + 360.0]
-        h_idx = np.clip(h, 0.0, 360.0).astype(np.int16)
+        h_idx = np.clip(hg, 0.0, 360.0).astype(np.int16)
 
         def band_lut(i):
             ys = ([band_vals[-1][i]] + [bv[i] for bv in band_vals]
@@ -1458,23 +2113,45 @@ def _apply_hsl(img, e):
             table = (np.interp(np.arange(361), xs, ys) / 100.0).astype(np.float32)
             return table[h_idx]
 
-        h = h + band_lut(0) * 30.0 * w_base
-        s = s * (1.0 + band_lut(1) * w_base)
-        v = v * (1.0 + band_lut(2) * 0.7 * w_base)
+        if any(bv[0] for bv in band_vals):
+            dh += band_lut(0) * 30.0
+        if any(bv[1] for bv in band_vals):
+            ds += band_lut(1)
+        if any(bv[2] for bv in band_vals):
+            dl += band_lut(2)
 
     if has_pc:
         h0 = float(sample[0])
         rng = max(float(e["pc_range"]), 5.0)
-        dist = np.abs((h - h0 + 180.0) % 360.0 - 180.0)
-        w = np.exp(-(dist / rng) ** 2) * w_base
-        h = h + e["pc_hue"] / 100.0 * 180.0 * w
-        s = s * (1.0 + e["pc_sat"] / 100.0 * w)
-        v = v * (1.0 + e["pc_lum"] / 100.0 * 0.7 * w)
+        dist = np.abs((hg - h0 + 180.0) % 360.0 - 180.0)
+        w = np.exp(-(dist / rng) ** 2)
+        dh += (e["pc_hue"] / 100.0 * 180.0) * w
+        ds += (e["pc_sat"] / 100.0) * w
+        dl += (e["pc_lum"] / 100.0) * w
 
-    hsv[..., 0] = h % 360.0
-    hsv[..., 1] = np.clip(s, 0.0, 1.0)
-    hsv[..., 2] = np.clip(v, 0.0, 1.0)
-    return cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+    # 2. matiz: girar el color y devolverle la luz que tenia
+    if dh.any():
+        dh *= w_base
+        dh = parejo(dh)
+        y0 = _luminance(img)
+        hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+        hsv[..., 0] += dh
+        hsv[..., 0] %= 360.0
+        img = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+        img = _set_lum(img, np.clip(_luminance(img), 0.0, 1.0), y0)
+
+    # 3. saturacion (sin salirse de gama) y luminancia (luz de verdad)
+    if ds.any():
+        ds *= w_base
+        img = _saturate(img, np.maximum(1.0 + parejo(ds), 0.0))
+    if dl.any():
+        dl *= w_base
+        dl = np.clip(parejo(dl), -1.0, 1.0)
+        y = np.clip(_luminance(img), 0.0, 1.0)
+        # +-100 = cerca de un paso de luz; al aclarar, hombro suave
+        y2 = _soft_shoulder(y * np.exp(dl * 0.42), 0.70).astype(np.float32)
+        img = _set_lum(img, y, y2)
+    return img
 
 
 def detail_geometry(full, edits):
@@ -1501,11 +2178,15 @@ def detail_stats(geo, edits, is_raw=False, camera=None, base=None):
     if is_raw and profile != RAW_PROFILE:
         # igual que en apply_edits: exposicion y curva fija tipo Camera Raw
         if e["exposure"]:
-            img = np.clip(img * np.float32(2.0 ** (e["exposure"] / EXPOSURE_GAMMA)),
-                          0.0, 1.0)
+            img = img * np.float32(2.0 ** (e["exposure"] / EXPOSURE_GAMMA))
+            if e["exposure"] > 0:
+                img = _soft_shoulder(img).astype(np.float32)
+            img = np.clip(img, 0.0, 1.0)
         img = _apply_profile(img, profile)
-    if e.get("tone_map", 0.0) > 0:
-        out["tm_log"] = log_avg_luminance(_apply_calibration(img, e))
+    if e.get("dehaze", 0.0):
+        # el color de la neblina se mide en la foto entera: un trozo suelto
+        # (la vista 1:1) no sabe donde esta lo mas velado
+        out["airlight"] = airlight(_apply_calibration(img, e))
     return out
 
 
@@ -1621,6 +2302,8 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
             # toma quemada la curva ya aplasta las luces, y bajar la
             # exposicion despues solo las volvia un gris liso (IMG_4187)
             img = img * np.float32(2.0 ** (e["exposure"] / EXPOSURE_GAMMA))
+            if e["exposure"] > 0:
+                img = _soft_shoulder(img).astype(np.float32)
             np.clip(img, 0.0, 1.0, out=img)
             tone_exposure = 0.0
         img = _apply_profile(img, profile)
@@ -1629,9 +2312,11 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
 
     # Mapeo tonal adaptativo: comprime el rango dinamico del RAW de forma
     # inteligente, preservando contraste local (como Lightroom / Capture One)
+    # (ya no es el Reinhard de antes: ese daba por hecho luz lineal y aqui
+    # la foto ya lleva curva, asi que la dejaba oscura y plana. Ahora es lo
+    # que promete el nombre: comprime el rango -- abre sombras y recoge
+    # luces POR ZONAS, conservando el detalle -- y va junto a Luces/Sombras)
     tm = e.get("tone_map", 0.0) / 100.0
-    if tm > 0:
-        img = img * (1.0 - tm) + tone_mapping(img, log_avg=st.get("tm_log")) * tm
 
     # Balance de blancos (temperatura / matiz)
     temp = e["temperature"] / 100.0
@@ -1655,33 +2340,23 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
     )
     # la misma curva para los tres canales: se lee la tabla de una pasada en
     # vez de canal a canal (leer `idx[..., c]` va salteado por la memoria)
-    img = tone_lut[_lut_index(img)]
-    if e["shadows"] or e["highlights"]:
-        img, levante = _local_tones(img, e["shadows"] / 100.0,
-                                    e["highlights"] / 100.0, region)
+    img = _leer_lut(img, tone_lut)
+    sombras = float(np.clip(e["shadows"] / 100.0 + 0.65 * tm, -1.0, 1.0))
+    luces = float(np.clip(e["highlights"] / 100.0 - 0.65 * tm, -1.0, 1.0))
+    if sombras or luces:
+        img, levante = _local_tones(img, sombras, luces, region)
         np.clip(img, 0.0, 1.0, out=img)
         # en el borrador (arrastrando) se omite, como el resto de la
         # reduccion de ruido: no se aprecia en movimiento y cuesta ~0,25 s
-        if e["shadows"] > 0 and not e.get("_draft_skip_detail"):
+        if sombras > 0 and not e.get("_draft_skip_detail"):
             img = _shadow_chroma_nr(img, levante, region)
 
     _check(should_stop)
 
     # Borrar neblina (dehaze)
     dh = e["dehaze"] / 100.0
-    if dh > 0:
-        # Estimacion de neblina con el canal oscuro suavizado; el mapa es
-        # muy suave, asi que se calcula a 1/4 de resolucion (mucho mas rapido)
-        small = cv2.resize(img, None, fx=0.25, fy=0.25,
-                           interpolation=cv2.INTER_AREA)
-        dark = cv2.GaussianBlur(small.min(axis=-1), (0, 0), 15 * 0.25)
-        dark = cv2.resize(dark, (img.shape[1], img.shape[0]),
-                          interpolation=cv2.INTER_LINEAR)
-        t = np.clip(dh * 0.7 * dark, 0.0, 0.9)[..., None]
-        img = np.clip((img - t) / (1.0 - t), 0.0, 1.0)
-    elif dh < 0:
-        a = -dh * 0.5
-        img = img * (1.0 - a) + a  # añade neblina (mezcla hacia blanco)
+    if dh:
+        img = _dehaze(img, dh, region, st.get("airlight"))
 
     _check(should_stop)
 
@@ -1689,8 +2364,8 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
     # e iluminaciones sin lavar la imagen general
     ac = e.get("adaptive_contrast", 0.0) / 100.0
     if ac > 0:
-        # CLAHE con intensidad variable: suave (clip_limit 2.0) a fuerte (4.0)
-        img = img * (1.0 - ac) + adaptive_contrast(img, clip_limit=2.0 + ac * 2.0) * ac
+        lum = _luminance(img)
+        img = _add_lum(img, lum, _local_contrast_delta(lum, ac, _lado(img, region)))
 
     _check(should_stop)
 
@@ -1701,27 +2376,19 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
         for c in range(3):
             img[..., c] = luts[c][idx[..., c]]
         del idx
+    if e["curve_lum"] != DEFAULT_CURVE:
+        img = _lum_curve(img, e["curve_lum"])
 
     # Saturacion y vitalidad
     sat = e["saturation"] / 100.0
     vib = e["vibrance"] / 100.0
     if sat or vib:
-        lum = _luminance(img)[..., None]
-        factor = 1.0 + sat
-        if vib:
-            current = img.max(-1) - img.min(-1)
-            factor = factor + vib * (1.0 - np.clip(current * 2.0, 0.0, 1.0))
-            factor = factor[..., None]
-        # lum + (img - lum) * factor, hecho encima del propio img
-        img -= lum
-        img *= factor
-        img += lum
-        np.clip(img, 0.0, 1.0, out=img)
+        img = _saturate(img, _sat_factor(img, sat, vib))
 
     _check(should_stop)
 
     # Mezclador HSL y color de punto
-    img = _apply_hsl(img, e)
+    img = _apply_hsl(img, e, region)
     _check(should_stop)
 
     # Mascaras con ajustes locales (degradados, pincel, sujeto/fondo IA)
@@ -1769,21 +2436,14 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
     # los 3 canales para no generar franjas de color.
     if e["clarity"]:
         lum = _luminance(img)
-        blur = cv2.GaussianBlur(lum, (0, 0), 30.0)
-        detail = lum - blur
-        protect = np.clip(1.0 - (2.0 * lum - 1.0) ** 2, 0.0, 1.0)
-        boost = (e["clarity"] / 100.0 * 0.6) * detail * protect
-        img += boost[..., None]
-        np.clip(img, 0.0, 1.0, out=img)
+        img = _add_lum(img, lum, _clarity_delta(
+            lum, e["clarity"] / 100.0, _lado(img, region)))
 
-    # Textura (detalle de frecuencia media; negativo suaviza)
+    # Textura (detalle de tamano medio; negativo suaviza)
     if e["texture"]:
-        blur = cv2.GaussianBlur(img, (0, 0), 4.0)
-        # img + (img - blur) * k, reusando blur como cuaderno de notas
-        np.subtract(img, blur, out=blur)
-        blur *= (e["texture"] / 100.0 * 0.9)
-        img += blur
-        np.clip(img, 0.0, 1.0, out=img)
+        lum = _luminance(img)
+        img = _add_lum(img, lum, _texture_delta(
+            lum, e["texture"] / 100.0, _lado(img, region)))
 
     _check(should_stop)
 
@@ -1791,7 +2451,7 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
     if e["sharp_amount"]:
         amount = e["sharp_amount"] / 100.0 * 1.2
         sigma = max(float(e["sharp_radius"]), 0.3)
-        high = img - cv2.GaussianBlur(img, (0, 0), sigma)
+        blur = cv2.GaussianBlur(img, (0, 0), sigma)
         # Detalle bajo = solo bordes fuertes (evita amplificar el ruido fino).
         # El umbral se resta al alto-paso, asi que hay que medirlo contra lo
         # que de verdad mide el detalle fino de una foto: la mitad de los
@@ -1801,15 +2461,11 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
         # 3 niveles, que sigue frenando el ruido sin borrar la textura.
         detail = e["sharp_detail"] / 100.0
         thr = (1.0 - detail) ** 2 * 0.012
-        if thr > 0:
-            high = np.sign(high) * np.maximum(np.abs(high) - thr, 0.0)
         # Mascara: limita el enfoque a las zonas con bordes
-        if e["sharp_masking"]:
-            mask = _sharpen_mask(img, e["sharp_masking"] / 100.0)
-            high *= mask[..., None]
-        high *= amount
-        img += high
-        np.clip(img, 0.0, 1.0, out=img)
+        mask = (_sharpen_mask(img, e["sharp_masking"] / 100.0)
+                if e["sharp_masking"] else None)
+        img = _enfocar(img, blur, mask, amount, thr)
+        del blur
 
     img = _apply_creative(img, e, should_stop, region)
 

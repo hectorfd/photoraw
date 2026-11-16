@@ -197,6 +197,8 @@ MASK_SECTIONS = [
         ("shadows",     "Sombras",     -100, 100, 1.0),
         ("whites",      "Blancos",     -100, 100, 1.0),
         ("blacks",      "Negros",      -100, 100, 1.0),
+        ("tone_map",          "Mapeo tonal",          0, 100, 1.0),
+        ("adaptive_contrast", "Contraste adaptativo", 0, 100, 1.0),
     ]),
     ("Color", [
         ("temperature", "Temperatura", -100, 100, 1.0),
@@ -209,6 +211,7 @@ MASK_SECTIONS = [
         ("clarity",      "Claridad",      -100, 100, 1.0),
         ("dehaze",       "Borrar neblina", -100, 100, 1.0),
         ("sharp_amount", "Enfoque",          0, 150, 1.0),
+        ("blur",         "Desenfoque",       0, 100, 1.0),
     ]),
     ("IA", [
         ("ai_denoise",  "Ruido IA",       0, 100, 1.0),
@@ -254,11 +257,23 @@ CAL_SECTIONS = [
     ]),
 ]
 
+# Correccion de lente a mano (engine._lens_manual)
+LENS_SECTIONS = [
+    ("", [
+        ("lens_distortion", "Distorsión",  -100, 100, 1.0),
+        ("lens_vignette",   "Viñeteado",   -100, 100, 1.0),
+    ]),
+    ("Aberración cromática", [
+        ("lens_ca_red",  "Rojo / cian",      -100, 100, 1.0),
+        ("lens_ca_blue", "Azul / amarillo",  -100, 100, 1.0),
+    ]),
+]
+
 # Solo los deslizadores: las filas "@combo" (tipo de brillo, receta de color)
 # no tienen ni rango ni escala y se sincronizan aparte
 SLIDERS = [row for _title, rows in
            SLIDER_SECTIONS + DETAIL_SECTIONS + FACE_SECTIONS + EFFECT_SECTIONS
-           + CAL_SECTIONS
+           + CAL_SECTIONS + LENS_SECTIONS
            for row in rows if row[0] != "@combo"]
 
 # Bandas del mezclador HSL: (clave del motor, etiqueta, color de la muestra)
@@ -340,6 +355,7 @@ CURVE_CHANNELS = [
     ("curve_r",   "Rojo",  "#e05555"),
     ("curve_g",   "Verde", "#55c060"),
     ("curve_b",   "Azul",  "#5588e0"),
+    ("curve_lum", "Luminosidad (sin tocar el color)", "#e8c860"),
 ]
 
 # Nombre legible de cada ajuste, para poder ensenar en la ventana de guardado
@@ -678,7 +694,7 @@ class RenderJob(QRunnable):
                 # rend6: curva base fija medida en Camera Raw (ya no copia el JPEG)
                 # rend7: ruido de color 1 de fabrica
                 # rend8: Sombras sin fosforescencia + limpieza de color donde levanta
-                key = "rend8-" + diskcache.result_key(self.base, self.cache_tag)
+                key = "rend16-" + diskcache.result_key(self.base, self.cache_tag)
                 hit = diskcache.load_result(self.path, key)
                 if hit is not None:
                     out = np.ascontiguousarray(hit[0])
@@ -801,7 +817,7 @@ class MaskAIJob(AIJob):
         if self.cancelled:
             self.window.on_mask_ai_done(str(self.path), None)
             return
-        key = "subj-" + diskcache.result_key(self.base)
+        key = "subj2-" + diskcache.result_key(self.base)
         hit = diskcache.load_result(self.path, key)
         if hit is not None:
             self.window.on_mask_ai_done(str(self.path), hit[0])
@@ -922,7 +938,7 @@ class HealJob(AIJob):
             return
         # "heal2": desde que el corrector usa LaMa tambien en manchas
         # pequenas, los resultados del relleno clasico guardados no valen
-        key = "heal4-" + diskcache.result_key(self.base, self.strokes)
+        key = "heal5-" + diskcache.result_key(self.base, self.strokes)
         hit = diskcache.load_result(self.path, key)
         if hit is not None:
             self.window.on_healed(str(self.path), hit[0], self.strokes)
@@ -2087,15 +2103,14 @@ class MainWindow(QMainWindow):
                             ["#4fb054", "#a8a2a8", "#c855c0"])
         # Tooltips de los algoritmos profesionales
         self.sliders["tone_map"].setToolTip(
-            "Mapeo tonal adaptativo (Reinhard):\n"
-            "Comprime el rango dinámico del RAW de forma inteligente,\n"
-            "preservando contraste local. Como Lightroom/Capture One.\n"
-            "0 = desactivado, 50-70 = recomendado para RAW oscuros.")
+            "Mapeo tonal: comprime el rango de la foto por zonas —\n"
+            "abre las sombras y recoge las luces a la vez, conservando\n"
+            "el detalle. Para contraluces y escenas con mucho contraste.\n"
+            "Se suma a Luces y Sombras. 30-60 = efecto natural.")
         self.sliders["adaptive_contrast"].setToolTip(
-            "Contraste adaptativo local (CLAHE):\n"
-            "Mejora el contraste por zonas sin lavar la imagen.\n"
-            "Revela detalle en sombras e iluminaciones.\n"
-            "0 = desactivado, 30-50 = efecto natural.")
+            "Contraste adaptativo: da volumen donde la foto está plana\n"
+            "(una fachada, un cielo nublado, niebla) y deja en paz lo que\n"
+            "ya tiene contraste. 30-50 = efecto natural.")
         reset_btn = QPushButton(icon("mdi6.restore"), "Restablecer ajustes")
         reset_btn.clicked.connect(self.reset_edits)
         adjust_box.layout().addWidget(reset_btn)
@@ -2132,6 +2147,38 @@ class MainWindow(QMainWindow):
         effects_box = self._build_section_box("Efectos", EFFECT_SECTIONS)
         color_box = self._build_color_box()
 
+        lens_box = self._build_section_box("Lente", LENS_SECTIONS)
+        self._lens_info = QLabel("")
+        self._lens_info.setWordWrap(True)
+        self._lens_info.setMinimumWidth(1)
+        self._lens_info.setStyleSheet("color: #8a8a8a; font-size: 11px;")
+        lens_box.layout().insertWidget(0, self._lens_info)
+        lens_reset = QPushButton(icon("mdi6.restore"), "Restablecer lente")
+        lens_reset.clicked.connect(self.reset_lens)
+        lens_box.layout().addWidget(lens_reset)
+        for clave, pista in (
+                ("lens_distortion",
+                 "Endereza las líneas rectas que el objetivo curva.\n"
+                 "Hacia la derecha: corrige el «barril» (líneas abombadas\n"
+                 "hacia fuera, típico del gran angular del móvil).\n"
+                 "Hacia la izquierda: corrige el «cojín» (hundidas hacia\n"
+                 "dentro). Fíjate en un horizonte o en el borde de un\n"
+                 "edificio cerca del margen de la foto."),
+                ("lens_vignette",
+                 "Esquinas oscuras del objetivo.\n"
+                 "Hacia la derecha las aclara; hacia la izquierda las\n"
+                 "oscurece (para devolver el viñeteado, o como efecto).\n"
+                 "Tus DNG ya traen su corrección y se aplica sola al abrir:\n"
+                 "esto es para afinar encima."),
+                ("lens_ca_red",
+                 "Franjas de color rojo o cian en los bordes con mucho\n"
+                 "contraste (ramas contra el cielo, marcos de ventana).\n"
+                 "Amplía la foto al 100 % en una esquina y muévelo hasta\n"
+                 "que la franja desaparezca."),
+                ("lens_ca_blue",
+                 "Lo mismo para las franjas azules o amarillas.")):
+            self.sliders[clave].setToolTip(pista)
+
         cal_box = self._build_section_box("Calibración", CAL_SECTIONS)
         cal_reset = QPushButton(icon("mdi6.restore"), "Restablecer calibración")
         cal_reset.clicked.connect(self.reset_calibration)
@@ -2166,7 +2213,25 @@ class MainWindow(QMainWindow):
         for _key, label, _color in CURVE_CHANNELS:
             self.channel_combo.addItem(label)
         self.channel_combo.currentIndexChanged.connect(self.on_channel_changed)
-        cv_layout.addWidget(self.channel_combo)
+        self.channel_combo.setToolTip(
+            "RGB: contraste clásico (una S también sube el color).\n"
+            "Rojo / Verde / Azul: corrigen un tinte, canal por canal.\n"
+            "Luminosidad: cambia la luz y deja el color como está —\n"
+            "contraste sin que la piel se ponga naranja.")
+        canal_row = QHBoxLayout()
+        canal_row.addWidget(self.channel_combo, 1)
+        self.curve_target_btn = QPushButton(icon("mdi6.target"), "")
+        self.curve_target_btn.setCheckable(True)
+        self.curve_target_btn.setFixedWidth(34)
+        self.curve_target_btn.setToolTip(
+            "Apuntar en la foto: actívalo y haz clic sobre la zona de la\n"
+            "foto que quieras aclarar u oscurecer. Su tono queda marcado\n"
+            "con un punto en la curva; súbelo o bájalo arrastrando o con\n"
+            "las flechas ↑ ↓ del teclado. Sigue activo para marcar más\n"
+            "zonas; vuelve a pulsarlo para salir.")
+        self.curve_target_btn.toggled.connect(self.toggle_curve_target)
+        canal_row.addWidget(self.curve_target_btn)
+        cv_layout.addLayout(canal_row)
 
         self.curve_widget = CurveWidget()
         self.curve_widget.curveChanged.connect(self.on_curve_changed)
@@ -2187,6 +2252,7 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(detail_box)
         right_layout.addWidget(face_box)
         right_layout.addWidget(effects_box)
+        right_layout.addWidget(lens_box)
         right_layout.addWidget(cal_box)
         right_layout.addStretch()
         # arrastrar sobre el histograma mueve Negros/Sombras/Exposicion/
@@ -2425,7 +2491,7 @@ class MainWindow(QMainWindow):
         size_label = QLabel("Tamaño del pincel")
         size_label.setMinimumWidth(92)
         mask_brush_size = NoWheelSlider(Qt.Horizontal)
-        mask_brush_size.setRange(5, 120)
+        mask_brush_size.setRange(1, 120)
         mask_brush_size.setValue(30)
         mask_brush_size.default_value = 30
         mask_brush_size.valueChanged.connect(
@@ -2438,6 +2504,37 @@ class MainWindow(QMainWindow):
         size_row.addWidget(mask_brush_size)
         size_row.addWidget(self.mask_brush_erase)
         v.addLayout(size_row)
+
+        # Dureza y flujo: valen para el pincel de mascaras y para Añadir /
+        # Restar de «Refinar a mano»
+        self.mask_brush_hard = NoWheelSlider(Qt.Horizontal)
+        self.mask_brush_flow = NoWheelSlider(Qt.Horizontal)
+        for slider, texto, lo, valor, pista in (
+                (self.mask_brush_hard, "Dureza", 0, 60,
+                 "Cómo es el borde del pincel.\n"
+                 "100 = borde nítido, corta en seco.\n"
+                 "0 = se desvanece desde el centro: la máscara se funde\n"
+                 "con lo de alrededor sin que se note dónde acaba."),
+                (self.mask_brush_flow, "Flujo", 1, 100,
+                 "Cuánto pone (o quita) cada pasada del pincel.\n"
+                 "100 = todo de una vez.\n"
+                 "Más bajo = cada pasada añade un poco y se va acumulando:\n"
+                 "repasas donde quieras más efecto, como pintar suave.")):
+            fila = QHBoxLayout()
+            etiqueta = QLabel(texto)
+            etiqueta.setMinimumWidth(92)
+            slider.setRange(lo, 100)
+            slider.setValue(valor)
+            slider.default_value = valor
+            slider.setToolTip(pista)
+            numero = QLabel(str(valor))
+            numero.setFixedWidth(42)
+            numero.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            slider.valueChanged.connect(lambda val, n=numero: n.setText(str(val)))
+            fila.addWidget(etiqueta)
+            fila.addWidget(slider)
+            fila.addWidget(numero)
+            v.addLayout(fila)
 
         self.mask_list = QListWidget()
         self.mask_list.setMaximumHeight(110)
@@ -2605,6 +2702,16 @@ class MainWindow(QMainWindow):
             band_row.addWidget(btn)
             self.band_buttons[key] = btn
         band_row.addStretch()
+        self.mix_target_btn = QPushButton(icon("mdi6.target"), "")
+        self.mix_target_btn.setCheckable(True)
+        self.mix_target_btn.setFixedWidth(34)
+        self.mix_target_btn.setToolTip(
+            "Elegir el color en la foto: actívalo y haz clic sobre lo que\n"
+            "quieras cambiar (el cielo, una falda, la piel). Se selecciona\n"
+            "solo el color que le corresponde y ya puedes mover Matiz,\n"
+            "Saturación y Luminancia. Vuelve a pulsarlo para salir.")
+        self.mix_target_btn.toggled.connect(self.toggle_mix_target)
+        band_row.addWidget(self.mix_target_btn)
         layout.addLayout(band_row)
 
         self.current_band = "red"
@@ -2839,7 +2946,7 @@ class MainWindow(QMainWindow):
         brush_label = QLabel(" Pincel: ")
         self._brush_widgets = [tb.addWidget(brush_label)]
         brush_slider = QSlider(Qt.Horizontal)
-        brush_slider.setRange(5, 120)
+        brush_slider.setRange(1, 120)
         brush_slider.setValue(30)
         brush_slider.setFixedWidth(110)
         brush_slider.valueChanged.connect(
@@ -3603,6 +3710,10 @@ class MainWindow(QMainWindow):
     def toggle_brush(self, on):
         if on and self.pick_btn.isChecked():
             self.pick_btn.setChecked(False)
+        if on and self.curve_target_btn.isChecked():
+            self.curve_target_btn.setChecked(False)
+        if on and self.mix_target_btn.isChecked():
+            self.mix_target_btn.setChecked(False)
         if on and self.mask_brush_btn.isChecked():
             self.mask_brush_btn.setChecked(False)
         if on and self.panel_stack.currentIndex() != 0:
@@ -3630,13 +3741,19 @@ class MainWindow(QMainWindow):
                     or e.get("flip_h") or e.get("flip_v")
                     or float(e.get("straighten") or 0.0))
 
+    def _brush_feel(self):
+        """(dureza, flujo) del pincel de mascaras, en 0..1, para guardarlos
+        en cada trazo: cada uno se queda con los que tenia al pintarse."""
+        return (self.mask_brush_hard.value() / 100.0,
+                self.mask_brush_flow.value() / 100.0)
+
     def on_strokes_changed(self):
         """Al soltar el raton: trazo de mascara o borrado del corrector."""
         if not self.preview.has_strokes():
             return
         self.ai_paused = False   # lo pides tu: se acabo la pausa
         if self.mask_refine_sign:
-            strokes = [[r, pts, self.mask_refine_sign]
+            strokes = [[r, pts, self.mask_refine_sign, *self._brush_feel()]
                        for r, pts in self.preview.take_strokes()]
             m = self._current_mask()
             if m is None:
@@ -3650,7 +3767,8 @@ class MainWindow(QMainWindow):
             return
         if self.mask_brush_on:
             sign = -1 if self.mask_brush_erase.isChecked() else 1
-            strokes = [[r, pts, sign] for r, pts in self.preview.take_strokes()]
+            strokes = [[r, pts, sign, *self._brush_feel()]
+                       for r, pts in self.preview.take_strokes()]
             m = self._current_mask()
             if m is None or m.get("type") != "brush":
                 self._create_mask({"type": "brush", "strokes": []})
@@ -4043,7 +4161,7 @@ class MainWindow(QMainWindow):
             self._touch_detail()
             if arr is not None:
                 self.histogram.set_image(arr)
-                self.curve_widget.set_histogram(self.histogram.lum_hist)
+                self._sync_curve_hist()
             if self.crop_mode:
                 self.preview.set_crop_rect(self.current_edits.get("crop") or None)
             elif not (self.show_mask or self.a_original.isChecked()
@@ -4270,11 +4388,25 @@ class MainWindow(QMainWindow):
             self.profile_combo.blockSignals(False)
         if getattr(self, "effect_combos", None):
             self._sync_effect_combos()
+        if hasattr(self, "_lens_info"):
+            self._update_lens_info()
 
     def _sync_curve_widget(self):
         key, _label, color = CURVE_CHANNELS[self.channel_combo.currentIndex()]
         self.curve_widget.set_curve(self.current_edits.get(key, engine.DEFAULT_CURVE), color)
         self._sync_parametric_view()
+        self._sync_curve_hist()
+
+    def _sync_curve_hist(self):
+        """De fondo, el histograma del canal que se esta editando: en Rojo,
+        el del rojo (antes siempre salia el de luminancia y un tinte se
+        corregia a ciegas)."""
+        key = CURVE_CHANNELS[self.channel_combo.currentIndex()][0]
+        canal = {"curve_r": "r", "curve_g": "g", "curve_b": "b"}.get(key)
+        self.curve_widget.set_histogram(self.histogram.channel_hist(canal))
+        # la curva de las mascaras tambien: es el mismo control
+        if hasattr(self, "mask_curve"):
+            self.mask_curve.set_histogram(self.histogram.lum_hist)
 
     def _sync_parametric_view(self):
         """Dibuja en el grafico la curva de los deslizadores parametricos."""
@@ -4285,7 +4417,38 @@ class MainWindow(QMainWindow):
             engine._parametric_lut(*par, n=256) if any(par) else None)
 
     def on_channel_changed(self, _index):
+        self.curve_widget.clear_selection()
         self._sync_curve_widget()
+
+    def toggle_curve_target(self, on):
+        """Apuntar en la foto: cada clic marca en la curva el tono pulsado."""
+        self._picker_toggled(
+            self.curve_target_btn, on,
+            "Haz clic en la foto sobre el tono que quieras mover; "
+            "luego súbelo o bájalo en la curva (flechas ↑ ↓)")
+
+    def toggle_mix_target(self, on):
+        """Mezclador: cada clic en la foto elige el color pulsado."""
+        self._picker_toggled(
+            self.mix_target_btn, on,
+            "Haz clic en la foto sobre el color que quieras cambiar")
+
+    def _picker_toggled(self, btn, on, mensaje):
+        """Los tres botones de «clic en la foto» (muestra del color de
+        punto, diana de la curva y diana del mezclador) usan el mismo modo
+        de la vista: al encender uno se apagan los otros, y el modo solo se
+        suelta cuando no queda ninguno."""
+        botones = (self.pick_btn, self.curve_target_btn, self.mix_target_btn)
+        if on:
+            if self.a_brush.isChecked():
+                self.a_brush.setChecked(False)
+            for otro in botones:
+                if otro is not btn and otro.isChecked():
+                    otro.setChecked(False)
+            self.preview.set_picker_mode(True)
+            self.statusBar().showMessage(mensaje)
+        elif not any(b.isChecked() for b in botones):
+            self.preview.set_picker_mode(False)
 
     def on_curve_changed(self, points):
         key = CURVE_CHANNELS[self.channel_combo.currentIndex()][0]
@@ -4611,24 +4774,27 @@ class MainWindow(QMainWindow):
         path = self.current_path
         if not path or path not in self.base_cache:
             return
-        if not masks_ai.model_available():
-            if QMessageBox.question(
-                    self, APP_NAME,
-                    "Hace falta descargar el modelo de segmentación (~168 MB) "
-                    "una sola vez.\n¿Descargar ahora?") != QMessageBox.Yes:
-                return
-            dl = QProgressDialog("Descargando modelo…", None, 0, 100, self)
-            dl.setWindowModality(Qt.WindowModal)
-            dl.setMinimumDuration(0)
-            try:
-                masks_ai.download_model(
-                    lambda p: (dl.setValue(int(p * 100)),
-                               QApplication.processEvents()))
-            except Exception as exc:
+        if not masks_ai.best_available():
+            bajar = QMessageBox.question(
+                self, APP_NAME,
+                "Hace falta descargar los modelos de segmentación "
+                "(~340 MB) una sola vez.\n¿Descargar ahora?") == QMessageBox.Yes
+            if not bajar and not masks_ai.model_available():
+                return      # sin ninguno no hay mascara que hacer
+            if bajar:
+                dl = QProgressDialog("Descargando modelos…", None, 0, 100, self)
+                dl.setWindowModality(Qt.WindowModal)
+                dl.setMinimumDuration(0)
+                try:
+                    masks_ai.download_model(
+                        lambda p: (dl.setValue(int(p * 100)),
+                                   QApplication.processEvents()))
+                except Exception as exc:
+                    dl.close()
+                    QMessageBox.warning(self, APP_NAME,
+                                        f"Falló la descarga: {exc}")
+                    return
                 dl.close()
-                QMessageBox.warning(self, APP_NAME, f"Falló la descarga: {exc}")
-                return
-            dl.close()
         cache = self.mask_ai_cache.get(path) or {}
         if cache.get("subject") is not None:
             self._create_mask({"type": kind})
@@ -4876,6 +5042,43 @@ class MainWindow(QMainWindow):
             self.store.set(self.current_path, self.current_edits)
         self.render_timer.start()
 
+    def reset_lens(self):
+        for key in engine.LENS_KEYS:
+            self.current_edits[key] = 0.0
+        self._sync_sliders()
+        if self.current_path:
+            self.store.set(self.current_path, self.current_edits)
+        self.request_render()
+
+    def _update_lens_info(self):
+        """Dice, bajo el titulo de la seccion Lente, que corrigio el programa
+        por su cuenta en esta foto (para que no haya que adivinarlo)."""
+        path = self.current_path
+        texto = ""
+        if path and loader.is_raw(path):
+            try:
+                from photoraw import lens
+                vin = lens.dng_vignette(path) is not None
+                dis = lens.dng_warp(path) is not None
+            except Exception:
+                vin = dis = False
+            if dis and vin:
+                texto = ("Automático: distorsión y viñeteado ya corregidos "
+                         "con los datos que trae este RAW.")
+            elif dis:
+                texto = ("Automático: distorsión ya corregida con los datos "
+                         "que trae este RAW.")
+            elif vin:
+                texto = ("Automático: viñeteado corregido con los datos de "
+                         "este RAW. No trae datos de distorsión (esta lente "
+                         "casi no deforma); si hace falta, a mano.")
+            else:
+                texto = "Este RAW no trae datos de corrección: ajústalo a mano."
+        elif path:
+            texto = "Foto ya revelada por la cámara: ajusta a mano si hace falta."
+        self._lens_info.setText(texto)
+        self._lens_info.setVisible(bool(texto))
+
     def reset_calibration(self):
         for key in ("cal_shadow_tint", "cal_red_hue", "cal_red_sat",
                     "cal_green_hue", "cal_green_sat", "cal_blue_hue",
@@ -4896,14 +5099,38 @@ class MainWindow(QMainWindow):
         self.request_render()
 
     def toggle_picker(self, on):
-        if on and self.a_brush.isChecked():
-            self.a_brush.setChecked(False)
-        self.preview.set_picker_mode(on)
-        if on:
-            self.statusBar().showMessage(
-                "Haz clic en la foto sobre el color que quieras ajustar")
+        self._picker_toggled(
+            self.pick_btn, on,
+            "Haz clic en la foto sobre el color que quieras ajustar")
 
     def on_color_picked(self, color):
+        if self.mix_target_btn.isChecked():
+            h, sat, _v, _a = color.getHsvF()
+            if sat < 0.06 or h < 0:
+                self.statusBar().showMessage(
+                    "Ese punto es gris, blanco o negro: no tiene un color "
+                    "que mover. Prueba sobre algo con color")
+                return
+            grados = h * 360.0
+            dist = [abs((grados - c + 180.0) % 360.0 - 180.0)
+                    for c in engine.HSL_CENTERS]
+            banda = engine.HSL_BANDS[dist.index(min(dist))]
+            self.on_band_selected(banda)
+            nombre = {k: lab for k, lab, _c in HSL_BAND_INFO}.get(banda, banda)
+            self.statusBar().showMessage(
+                f"Color elegido: {nombre} — mueve Matiz, Saturación o "
+                "Luminancia")
+            return
+        if self.curve_target_btn.isChecked():
+            key = CURVE_CHANNELS[self.channel_combo.currentIndex()][0]
+            x = engine.curve_input_at(
+                self.current_edits, key,
+                (color.redF(), color.greenF(), color.blueF()))
+            self.curve_widget.add_point_at(x)
+            self.statusBar().showMessage(
+                f"Tono {round(x * 255)} marcado en la curva — súbelo o bájalo "
+                "arrastrando o con las flechas ↑ ↓")
+            return
         self.pick_btn.setChecked(False)
         h, s, v, _a = color.getHsvF()
         self.current_edits["pc_sample"] = [max(h, 0.0) * 360.0, s, v]
@@ -5519,7 +5746,7 @@ class MainWindow(QMainWindow):
                             progress_cb=self._export_progress(
                                 progress, f"Corrector en {path.name}…")))
                     base = self._export_ai_step(
-                        path, "heal4-" + diskcache.result_key(base, strokes),
+                        path, "heal5-" + diskcache.result_key(base, strokes),
                         do_heal, f"Corrector en {path.name}…", progress)
                 erase_ops = edits.get("erase_ops")
                 if erase_ops and generative.model_available():
@@ -5551,7 +5778,7 @@ class MainWindow(QMainWindow):
                 if (mask_types & {"subject", "background"}
                         and masks_ai.model_available()):
                     ai_masks["subject"] = self._export_ai_step(
-                        path, "subj-" + diskcache.result_key(base),
+                        path, "subj2-" + diskcache.result_key(base),
                         lambda b=base: masks_ai.subject_mask(b),
                         f"Máscara IA en {path.name}…", progress)
                 if "face_part" in mask_types and face_parse.model_available():

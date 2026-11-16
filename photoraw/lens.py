@@ -225,6 +225,128 @@ _LINEAL_A_BT709 = np.where(_L16 < 0.018, _L16 * 4.5,
                            1.099 * _L16 ** 0.45 - 0.099).astype(np.float32)
 
 
+# --- Distorsion que trae el propio DNG ---------------------------------------
+# Los RAW del ultra gran angular del iPhone (0,5x) llevan en su lista de
+# opcodes un WarpRectilinear2 (DNG 1.6): la distorsion exacta de ESE objetivo,
+# calculada por Apple. La camara principal y la frontal no lo traen: casi no
+# distorsionan. (Visto el 2026-11-15 en IMG_3410 e IMG_4502.)
+_WARP_RECTILINEAR = 1
+_WARP_RECTILINEAR2 = 14
+
+
+@functools.lru_cache(maxsize=64)
+def _dng_warp_cached(path, mtime):
+    import struct
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    e, ifds = _tiff_ifds(data)
+    for ifd in ifds:
+        if _OPCODE_LIST3 not in ifd:
+            continue
+        _, cnt, raw = ifd[_OPCODE_LIST3]
+        off = struct.unpack(e + "I", raw)[0]
+        b = data[off:off + cnt]
+        n = struct.unpack(">I", b[:4])[0]
+        p = 4
+        for _ in range(n):
+            oid, _ver, _flags, size = struct.unpack(">IIII", b[p:p + 16])
+            d = b[p + 16:p + 16 + size]
+            if oid in (_WARP_RECTILINEAR, _WARP_RECTILINEAR2) and size >= 8:
+                planos = struct.unpack(">I", d[:4])[0]
+                if oid == _WARP_RECTILINEAR:
+                    # por plano: kr0..kr3 (potencias pares de r) + kt0, kt1
+                    por = 6
+                    if size < 4 + planos * por * 8 + 16:
+                        return None
+                    v = struct.unpack(">%dd" % (planos * por + 2),
+                                      d[4:4 + (planos * por + 2) * 8])
+                    radial = []
+                    for i in range(planos):
+                        k = v[i * por:i * por + 4]
+                        c = [0.0] * 15
+                        c[0], c[2], c[4], c[6] = k
+                        radial.append(tuple(c))
+                    return {"radial": radial, "cx": v[-2], "cy": v[-1],
+                            "reciproco": False, "rmin": 0.0, "rmax": 1.0}
+                # WarpRectilinear2, por plano: kr0..kr14 (potencias de r),
+                # kt0, kt1, radio minimo y maximo validos; luego el centro
+                # y un entero: 1 = la proporcion va invertida (1 / polinomio)
+                por = 19
+                if size < 4 + planos * por * 8 + 16 + 4:
+                    return None
+                v = struct.unpack(">%dd" % (planos * por + 2),
+                                  d[4:4 + (planos * por + 2) * 8])
+                rec = struct.unpack(
+                    ">I", d[4 + (planos * por + 2) * 8:][:4])[0]
+                return {"radial": [tuple(v[i * por:i * por + 15])
+                                   for i in range(planos)],
+                        "cx": v[-2], "cy": v[-1], "reciproco": bool(rec),
+                        "rmin": v[17], "rmax": v[18]}
+            p += 16 + size
+    return None
+
+
+def dng_warp(path):
+    """Datos de distorsion del DNG (ver `_dng_warp_cached`) o None."""
+    if Path(path).suffix.lower() != ".dng":
+        return None
+    try:
+        return _dng_warp_cached(str(path), Path(path).stat().st_mtime)
+    except Exception:
+        return None
+
+
+def apply_dng_warp(rgb, path, flip=0):
+    """Endereza la foto con la distorsion que trae el DNG. Sin datos en el
+    archivo devuelve `rgb` tal cual.
+
+    Segun la especificacion DNG: cada pixel del resultado sale del punto
+    centro + (pixel - centro) * f(r), con r = distancia al centro medida en
+    «esquinas» (1 = la esquina mas lejana) y f el polinomio del archivo."""
+    import cv2
+    w_ = dng_warp(path)
+    if w_ is None:
+        return rgb
+    h, w = rgb.shape[:2]
+    # el centro viene en la orientacion del sensor; la foto llega ya girada
+    cxn, cyn = w_["cx"], w_["cy"]
+    if flip & 4:
+        cxn, cyn = cyn, cxn
+    if flip & 1:
+        cxn = 1.0 - cxn
+    if flip & 2:
+        cyn = 1.0 - cyn
+    cx, cy = cxn * (w - 1), cyn * (h - 1)
+    rmax = max(np.hypot(cx, cy), np.hypot(w - 1 - cx, cy),
+               np.hypot(cx, h - 1 - cy), np.hypot(w - 1 - cx, h - 1 - cy))
+    dx = (np.arange(w, dtype=np.float32) - cx) / rmax
+    dy = (np.arange(h, dtype=np.float32) - cy) / rmax
+    r = np.sqrt(dy[:, None] ** 2 + dx[None, :] ** 2)
+    np.clip(r, w_["rmin"], w_["rmax"], out=r)
+    planos = w_["radial"]
+    capas = []
+    for c in range(3):
+        k = planos[c if len(planos) >= 3 else 0]
+        f = np.zeros_like(r)
+        for coef in reversed(k):            # Horner: k0 + k1 r + k2 r^2 ...
+            f *= r
+            f += coef
+        if w_["reciproco"]:
+            f = 1.0 / np.maximum(f, 1e-3)
+        mx = (f * dx[None, :] * rmax + cx).astype(np.float32)
+        my = (f * dy[:, None] * rmax + cy).astype(np.float32)
+        if len(planos) < 3:
+            # un solo plano: los tres colores se mueven igual, de una vez
+            return cv2.remap(rgb, mx, my, cv2.INTER_CUBIC,
+                             borderMode=cv2.BORDER_REPLICATE)
+        capas.append(cv2.remap(np.ascontiguousarray(rgb[..., c]), mx, my,
+                               cv2.INTER_CUBIC,
+                               borderMode=cv2.BORDER_REPLICATE))
+    return np.dstack(capas)
+
+
 def apply_dng_vignette(rgb, path, flip=0, linear=False):
     """Aplica el vineteado del DNG a la foto que salio de LibRaw (uint8 o
     uint16 con la curva BT.709, o float32 0..1 lineal si `linear`). `flip`:
@@ -265,6 +387,11 @@ def correct(rgb, path, flip=0, linear=False):
     camara y el objetivo estan en lensfun, su perfil. Si algo falla devuelve
     `rgb` sin tocar -- nunca por esto se debe quedar una foto sin poder
     abrirse."""
+    # en el orden en que los lista el DNG: primero enderezar, luego la luz
+    try:
+        rgb = apply_dng_warp(rgb, path, flip)
+    except Exception:
+        pass
     try:
         rgb = apply_dng_vignette(rgb, path, flip, linear)
     except Exception:

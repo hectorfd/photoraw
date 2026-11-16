@@ -149,7 +149,12 @@ def _ring(core, width):
 # Parches hasta este tamano (fraccion del lado mayor) se curan copiando piel
 # real de al lado, como el pincel corrector de Lightroom; los mayores van a
 # LaMa, que sabe reconstruir cosas que no estan en la foto
-PATCH_FRAC = 0.05
+# Era 0,05 (un parche de 100 px en la vista previa): en una cara pequena eso
+# es media frente, alrededor solo quedan cejas, ojos y pelo, y la copia traia
+# un trozo de ellos (el «ciclope» de IMG_4598, 2026-11-15). Comparado en esa
+# foto, de 28 px para arriba LaMa deja la frente limpia y la copia no. Copiar
+# queda para lo que hace mejor: granitos y motas, con piel de sobra al lado
+PATCH_FRAC = 0.012
 LAMA_GAMMA = 2.2
 # medido: granitos en piel 0,20-0,48, junto a la comisura del labio 0,66;
 # junto a juntas de baldosa 0,59-0,92 (IMG_4205 / IMG_4170). Junto a una
@@ -157,6 +162,10 @@ LAMA_GAMMA = 2.2
 # anillo la encuentra); solo las lineas muy marcadas van a LaMa. Con el corte
 # en 0,5 la comisura iba a LaMa y salia la mancha lisa y anaranjada
 COHERENCE_MAX = 0.75
+# Coste a partir del cual ni la mejor fuente vale (todas traen algo dentro:
+# el parche es tan grande que alrededor solo hay ojos, cejas y pelo). Mejor
+# no copiar y que lo rellene LaMa
+COSTE_MAX = 6.0
 
 
 def _structure(win, side):
@@ -209,6 +218,19 @@ def _patch_heal(img, all_mask, comp, y0, y1, x0, x1):
     ring = _ring(cover.astype(np.uint8), ring_w) & (busy[ty0:ty1, tx0:tx1] == 0)
     if ring.sum() < 20:
         return False
+    # El anillo tiene que ser «la piel de alrededor», no todo lo que haya
+    # alrededor: en una cara pequena, el anillo de un parche en la frente
+    # pisa la ceja y el nacimiento del pelo. Con ellos dentro, el parche se
+    # buscaba parecido a «piel con ceja» y el ajuste de tono arrastraba el
+    # oscuro de la ceja hacia dentro (una sombra en mitad de la frente). Se
+    # queda solo con lo que se parece a la mayoria del anillo
+    lum_w = win[ty0:ty1, tx0:tx1] @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    vals = lum_w[ring]
+    med = float(np.median(vals))
+    mad = float(np.median(np.abs(vals - med))) * 1.48
+    piel = ring & (np.abs(lum_w - med) <= max(3.0 * mad, 0.12 * med, 0.004))
+    if piel.sum() >= max(20, 0.5 * ring.sum()):
+        ring = piel
 
     # se compara textura (paso alto), no tono: el tono se corrige despues
     sig = max(side / 4.0, 1.5)
@@ -227,6 +249,10 @@ def _patch_heal(img, all_mask, comp, y0, y1, x0, x1):
     lum = win @ np.array([0.2126, 0.7152, 0.0722], np.float32)
     tgt_lum = float(lum[ty0:ty1, tx0:tx1][ring].mean())
     escala = float(np.mean(tgt ** 2)) + 1e-8
+    # cuanto varia la luz en la piel de alrededor: la vara de medir para
+    # saber si una fuente trae «algo» dentro (ver abajo)
+    tgt_var = float(lum[ty0:ty1, tx0:tx1][ring].std()) + 0.004
+    tgt_color = win[ty0:ty1, tx0:tx1][ring].mean(0)
     ch, cw = ty1 - ty0, tx1 - tx0
     blend = _blend_mask(core)
     # todo lo que la copia llega a tocar, cola del desvanecido incluida: una
@@ -253,10 +279,28 @@ def _patch_heal(img, all_mask, comp, y0, y1, x0, x1):
             # ni ser de una zona de luz muy distinta (otra parte de la cara)
             src_lum = float(lum[sy0:sy0 + ch, sx0:sx0 + cw][ring].mean())
             coste += 2.0 * abs(np.log((src_lum + 0.01) / (tgt_lum + 0.01)))
+            # NI TRAER NADA DENTRO. Hasta aqui solo se miraba el ANILLO de
+            # la fuente (que encaje con el entorno) y que no tuviera lineas;
+            # un ojo, una ceja o un mechon de pelo no son «lineas» y su
+            # anillo puede ser piel perfecta: se copiaban enteros a la
+            # frente (el «ciclope», 2026-11-15, IMG_4598 con pincel grande).
+            # Lo que se va a pegar tiene que ser tan liso como la piel de
+            # alrededor del parche, y de su mismo color
+            dentro = lum[sy0 + cy, sx0 + cx]
+            src_var = float(dentro.std())
+            coste += 6.0 * max(np.log(src_var / tgt_var) - np.log(1.6), 0.0)
+            # (cada pixel del interior contra la luz de su propio anillo:
+            # una mancha oscura en medio de piel clara)
+            pico = float(np.abs(dentro - src_lum).max())
+            coste += 6.0 * max(pico / (src_lum + 0.02) - 0.45, 0.0)
+            src_color = win[sy0 + cy, sx0 + cx].mean(0)
+            dif = (src_color + 0.01) / (tgt_color + 0.01)
+            dif = dif / dif.mean()          # solo el color, no la luz
+            coste += 8.0 * float(np.abs(np.log(dif)).max())
             coste += 0.04 * dist                  # a igualdad, lo mas cerca
             if coste < coste_min:
                 coste_min, mejor = coste, (sy0, sx0)
-    if mejor is None:
+    if mejor is None or coste_min > COSTE_MAX:
         return False
 
     sy0, sx0 = mejor
