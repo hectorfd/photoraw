@@ -371,6 +371,11 @@ def apply_dng_vignette(rgb, path, flip=0, linear=False):
         x = np.clip(rgb.astype(np.float32) / top, 0.0, 1.0)
         lin = _BT709_A_LINEAL16[(x * 65535 + 0.5).astype(np.uint16)]
     lin *= gain
+    if linear and rgb.dtype == np.float32:
+        # luz lineal en float: lo que pasa de blanco se conserva (el loader
+        # lo guarda con hombro, ver `luz`); solo se quita lo negativo
+        np.maximum(lin, 0.0, out=lin)
+        return lin
     np.clip(lin, 0.0, 1.0, out=lin)
     out = lin if linear else _LINEAL_A_BT709[(lin * 65535 + 0.5).astype(np.uint32)]
     if rgb.dtype == np.uint16:

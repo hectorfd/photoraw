@@ -2177,11 +2177,8 @@ def detail_stats(geo, edits, is_raw=False, camera=None, base=None):
                                   e.get("profile", "standard"))
     if is_raw and profile != RAW_PROFILE:
         # igual que en apply_edits: exposicion y curva fija tipo Camera Raw
-        if e["exposure"]:
-            img = img * np.float32(2.0 ** (e["exposure"] / EXPOSURE_GAMMA))
-            if e["exposure"] > 0:
-                img = _soft_shoulder(img).astype(np.float32)
-            img = np.clip(img, 0.0, 1.0)
+        from photoraw import luz
+        img = luz.revelar(img, None, 2.0 ** e["exposure"])
         img = _apply_profile(img, profile)
     if e.get("dehaze", 0.0):
         # el color de la neblina se mide en la foto entera: un trozo suelto
@@ -2285,27 +2282,29 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
     tone_exposure = e["exposure"]
     # Balance de blancos en Kelvin: lo primero, sobre la luz del RAW recien
     # revelado, igual que si la camara hubiera disparado con ese balance
-    if is_raw and wb_color is not None and e.get("wb_temp"):
-        from photoraw import wb
-        img = wb.apply(img, wb_color.correction(e["wb_temp"],
-                                                e.get("wb_tint", 0.0)))
-    if is_raw and profile != RAW_PROFILE:
-        # Como Camera Raw: exposicion base del DNG (ya puesta al abrir) y
-        # una curva FIJA, la misma para todas las fotos. Antes se copiaba el
-        # JPEG que la camara mete dentro del RAW (`camera_base_lut`), pero
-        # ese JPEG ya viene procesado por zonas (la app Moment/el iPhone
-        # aclaran la cara aparte), y para imitarlo con una sola curva habia
-        # que levantar las sombras x8: piel naranja, velo y ruido (IMG_4210
-        # frente a Photoshop, 2026-09-23). `camera` ya no se usa aqui.
-        if e["exposure"]:
-            # la exposicion va ANTES de la curva, como en Lightroom: en una
-            # toma quemada la curva ya aplasta las luces, y bajar la
-            # exposicion despues solo las volvia un gris liso (IMG_4187)
-            img = img * np.float32(2.0 ** (e["exposure"] / EXPOSURE_GAMMA))
-            if e["exposure"] > 0:
-                img = _soft_shoulder(img).astype(np.float32)
-            np.clip(img, 0.0, 1.0, out=img)
+    if is_raw:
+        # Balance en Kelvin y exposicion, en luz lineal de verdad: el RAW
+        # llega con las luces que pasan de blanco guardadas en un hombro
+        # (ver `luz`); aqui se deshace, se balancea y expone, y lo que sigue
+        # pasando de blanco se acerca a el en curva en vez de cortarse.
+        # La exposicion va ANTES de la curva, como en Lightroom (IMG_4187:
+        # despues, bajarla en una toma quemada daba un gris liso). Con el
+        # perfil "RAW" la exposicion sigue yendo en la curva de tono.
+        from photoraw import luz
+        m = None
+        if wb_color is not None and e.get("wb_temp"):
+            m = wb_color.correction(e["wb_temp"], e.get("wb_tint", 0.0))
+        ganancia = 1.0
+        if profile != RAW_PROFILE and e["exposure"]:
+            ganancia = 2.0 ** e["exposure"]
             tone_exposure = 0.0
+        img = _por_franjas(luz.revelar)(img, m, ganancia)
+    if is_raw and profile != RAW_PROFILE:
+        # Como Camera Raw: una curva FIJA, la misma para todas las fotos.
+        # Antes se copiaba el JPEG que la camara mete dentro del RAW
+        # (`camera_base_lut`), pero ese JPEG ya viene procesado por zonas y
+        # para imitarlo habia que levantar las sombras x8: piel naranja, velo
+        # y ruido (IMG_4210 frente a Photoshop, 2026-09-23).
         img = _apply_profile(img, profile)
     img = _apply_calibration(img, e)
     _check(should_stop)

@@ -694,7 +694,7 @@ class RenderJob(QRunnable):
                 # rend6: curva base fija medida en Camera Raw (ya no copia el JPEG)
                 # rend7: ruido de color 1 de fabrica
                 # rend8: Sombras sin fosforescencia + limpieza de color donde levanta
-                key = "rend16-" + diskcache.result_key(self.base, self.cache_tag)
+                key = "rend17-" + diskcache.result_key(self.base, self.cache_tag)
                 hit = diskcache.load_result(self.path, key)
                 if hit is not None:
                     out = np.ascontiguousarray(hit[0])

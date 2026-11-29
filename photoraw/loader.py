@@ -107,19 +107,25 @@ def _load_rgb(path, half_size):
         # mas la exposicion base del DNG (como Lightroom); si no la trae, 1 EV,
         # que es lo que ponen los iPhone. Si aun asi queda oscura, ya la
         # levanta `engine.auto_tone` hasta donde la dejo la camara.
+        # Se revela en luz LINEAL y sin la exposicion base (LibRaw la
+        # aplicaria recortando a blanco); la exposicion se pone aqui en
+        # float, sin techo, y lo que pasa de blanco se guarda comprimido
+        # con un hombro (ver `luz`): asi Luces/Exposicion lo recuperan.
+        from photoraw import luz
         opts = dict(use_camera_wb=True, half_size=half_size, output_bps=16,
-                    no_auto_bright=True,
+                    no_auto_bright=True, gamma=(1, 1),
                     highlight_mode=rawpy.HighlightMode.Blend)
-        if not propio:
-            base_ev = _baseline_exposure(path)
-            opts["bright"] = 2.0 ** (DEFAULT_BASELINE_EV if base_ev is None
-                                     else base_ev)
         with rawpy.imread(str(path)) as raw:
-            rgb = raw.postprocess(**opts)
+            lin = raw.postprocess(**opts)
             flip = int(getattr(raw.sizes, "flip", 0) or 0)
-        if propio:
-            return rgb    # sale de la fusion: sus tomas ya se corrigieron
-        return lens.correct(rgb, path, flip)
+        lin = lin.astype(np.float32) / np.float32(65535.0)
+        if not propio:
+            # el DNG de la fusion ya sale corregido de sus tomas
+            lin = lens.correct(lin, path, flip, linear=True)
+            base_ev = _baseline_exposure(path)
+            lin *= np.float32(2.0 ** (DEFAULT_BASELINE_EV if base_ev is None
+                                      else base_ev))
+        return (luz.guardar(lin) * 65535 + 0.5).astype(np.uint16)
     tiff16 = _load_tiff16(path)
     if tiff16 is not None:
         return lens.correct(tiff16, path)
