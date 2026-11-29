@@ -223,7 +223,8 @@ MASK_SLIDERS = [row for _title, rows in MASK_SECTIONS for row in rows]
 
 MASK_TYPE_NAMES = {"linear": "Lineal", "radial": "Radial", "brush": "Pincel",
                    "poly": "Rectángulo", "subject": "Sujeto IA",
-                   "background": "Fondo IA"}
+                   "background": "Fondo IA", "color_range": "Rango de color",
+                   "lum_range": "Rango de luz"}
 
 # Mascaras de retrato (face_parse): zonas que se ofrecen en el menu
 FACE_PART_NAMES = [("skin", "Piel"), ("hair", "Cabello"), ("brows", "Cejas"),
@@ -1093,6 +1094,7 @@ class PhotoView(QGraphicsView):
     zoomChanged = Signal(float)
     strokesChanged = Signal()
     colorPicked = Signal(QColor)
+    pointPicked = Signal(float, float)   # mismo clic, en 0..1 de la foto
     cropChanged = Signal(list)
     maskDrawn = Signal(str, dict)
     maskDragging = Signal(str, dict)  # mientras dibujas: mascara de mentira
@@ -1802,6 +1804,8 @@ class PhotoView(QGraphicsView):
                 img = self._item.pixmap().toImage()
                 x = min(int(pos.x()), img.width() - 1)
                 y = min(int(pos.y()), img.height() - 1)
+                self.pointPicked.emit(pos.x() / max(img.width(), 1),
+                                      pos.y() / max(img.height(), 1))
                 self.colorPicked.emit(img.pixelColor(x, y))
             return
         if self._brush_mode and self._has_photo and event.button() == Qt.LeftButton:
@@ -2063,6 +2067,7 @@ class MainWindow(QMainWindow):
             lambda _v: self._touch_detail())
         self.preview.strokesChanged.connect(self.on_strokes_changed)
         self.preview.colorPicked.connect(self.on_color_picked)
+        self.preview.pointPicked.connect(self.on_point_picked)
         self.preview.cropChanged.connect(self.on_crop_changed)
 
         right = QWidget()
@@ -2487,6 +2492,22 @@ class MainWindow(QMainWindow):
         row2.addWidget(b_face)
         v.addLayout(row2)
 
+        row3 = QHBoxLayout()
+        b_col = QPushButton(icon("mdi6.eyedropper-variant"), "Rango de color")
+        b_col.setToolTip(
+            "Elige por COLOR: haz clic en la foto sobre el color que quieras\n"
+            "(un cielo, un sillón, una camiseta) y se marca todo lo que tenga\n"
+            "ese color, esté donde esté. Mayús + clic añade otro color.")
+        b_col.clicked.connect(lambda: self.add_range_mask("color_range"))
+        b_lum = QPushButton(icon("mdi6.brightness-6"), "Rango de luz")
+        b_lum.setToolTip(
+            "Elige por LUZ: marca solo lo claro, solo lo oscuro o los tonos\n"
+            "medios, según los deslizadores Desde / Hasta.")
+        b_lum.clicked.connect(lambda: self.add_range_mask("lum_range"))
+        row3.addWidget(b_col)
+        row3.addWidget(b_lum)
+        v.addLayout(row3)
+
         size_row = QHBoxLayout()
         size_label = QLabel("Tamaño del pincel")
         size_label.setMinimumWidth(92)
@@ -2540,6 +2561,59 @@ class MainWindow(QMainWindow):
         self.mask_list.setMaximumHeight(110)
         self.mask_list.currentRowChanged.connect(self.on_mask_selected)
         v.addWidget(self.mask_list)
+
+        # controles de las mascaras de rango (solo se ven con una elegida)
+        self.range_box = QWidget()
+        rv = QVBoxLayout(self.range_box)
+        rv.setContentsMargins(0, 0, 0, 0)
+        pick_row = QHBoxLayout()
+        self.range_swatches = QLabel()
+        self.range_swatches.setMinimumHeight(18)
+        self.range_pick_btn = QPushButton(icon("mdi6.eyedropper-variant"),
+                                          "Elegir color")
+        self.range_pick_btn.setCheckable(True)
+        self.range_pick_btn.setToolTip(
+            "Clic en la foto: el color de la máscara.\n"
+            "Mayús + clic: añade otro color a los que ya tiene.")
+        self.range_pick_btn.toggled.connect(self.toggle_range_pick)
+        pick_row.addWidget(self.range_swatches, 1)
+        pick_row.addWidget(self.range_pick_btn)
+        self.range_pick_row = QWidget()
+        self.range_pick_row.setLayout(pick_row)
+        pick_row.setContentsMargins(0, 0, 0, 0)
+        rv.addWidget(self.range_pick_row)
+        self.range_sliders = {}
+        for key, texto, lo, hi, pista in (
+                ("amount", "Amplitud", 0, 100,
+                 "Cuánto se puede alejar un color del elegido y seguir\n"
+                 "dentro. Bajo = solo ese color exacto; alto = sus vecinos."),
+                ("lo", "Desde", 0, 100,
+                 "La luz más oscura que entra (0 = negro)"),
+                ("hi", "Hasta", 0, 100,
+                 "La luz más clara que entra (100 = blanco)"),
+                ("soft", "Suavidad", 1, 50,
+                 "Cuánto se funde el borde: bajo = corta en seco,\n"
+                 "alto = entra poco a poco")):
+            fila = QWidget()
+            fl = QHBoxLayout(fila)
+            fl.setContentsMargins(0, 0, 0, 0)
+            etiqueta = QLabel(texto)
+            etiqueta.setMinimumWidth(92)
+            slider = NoWheelSlider(Qt.Horizontal)
+            slider.setRange(lo, hi)
+            slider.setToolTip(pista)
+            numero = QLabel("0")
+            numero.setFixedWidth(42)
+            numero.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            slider.valueChanged.connect(
+                lambda val, k=key, n=numero: self.on_range_slider(k, val, n))
+            fl.addWidget(etiqueta)
+            fl.addWidget(slider)
+            fl.addWidget(numero)
+            rv.addWidget(fila)
+            self.range_sliders[key] = (fila, slider, numero)
+        self.range_box.setVisible(False)
+        v.addWidget(self.range_box)
 
         refine_row = QHBoxLayout()
         refine_label = QLabel("Refinar a mano")
@@ -4438,7 +4512,8 @@ class MainWindow(QMainWindow):
         punto, diana de la curva y diana del mezclador) usan el mismo modo
         de la vista: al encender uno se apagan los otros, y el modo solo se
         suelta cuando no queda ninguno."""
-        botones = (self.pick_btn, self.curve_target_btn, self.mix_target_btn)
+        botones = (self.pick_btn, self.curve_target_btn, self.mix_target_btn,
+                   self.range_pick_btn)
         if on:
             if self.a_brush.isChecked():
                 self.a_brush.setChecked(False)
@@ -4591,6 +4666,7 @@ class MainWindow(QMainWindow):
         self.mask_invert.blockSignals(True)
         self.mask_invert.setChecked(bool((m or {}).get("invert")))
         self.mask_invert.blockSignals(False)
+        self._sync_range_controls(m)
         con_feather = bool(m) and m.get("type") in ("radial", "poly")
         self.mask_feather.setEnabled(con_feather)
         self.mask_feather.blockSignals(True)
@@ -4706,6 +4782,124 @@ class MainWindow(QMainWindow):
     def on_mask_drawn(self, kind, params):
         self.preview.set_mask_draw_mode(None)
         self._create_mask({"type": kind, **params})
+
+    # ---------- mascaras de rango (color / luz) ----------
+
+    def add_range_mask(self, kind):
+        if not self.current_path:
+            return
+        self.mask_brush_btn.setChecked(False)
+        self._uncheck_refine()
+        self.preview.set_mask_draw_mode(None)
+        if kind == "color_range":
+            self._create_mask({"type": "color_range", "samples": [],
+                               "amount": 50.0})
+            self.range_pick_btn.setChecked(True)
+        else:
+            self._create_mask({"type": "lum_range", "lo": 70.0, "hi": 100.0,
+                               "soft": 15.0})
+            self.statusBar().showMessage(
+                "Rango de luz: elige con Desde / Hasta qué tonos entran")
+
+    def toggle_range_pick(self, on):
+        self._picker_toggled(
+            self.range_pick_btn, on,
+            "Haz clic en la foto sobre el color que quieras seleccionar "
+            "(Mayús + clic añade otro color)")
+
+    def _mask_fuente(self, h, w):
+        """La foto sin ajustes, con el recorte y giro actuales, a h x w:
+        lo que miran las mascaras de rango para el velo y el cuentagotas."""
+        path = self.current_path
+        base = self.base_cache.get(path) if path else None
+        if base is None:
+            return None
+        geo = {k: v for k, v in self.current_edits.items() if k != "masks"}
+        key = (path, id(base), h, w,
+               json.dumps(geo, sort_keys=True, default=str))
+        cache = getattr(self, "_fuente_cache", None)
+        if cache and cache[0] == key:
+            return cache[1]
+        bh, bw = base.shape[:2]
+        f = min(1.0, 1600.0 / max(bh, bw))
+        small = (cv2.resize(base, (int(bw * f), int(bh * f)),
+                            interpolation=cv2.INTER_AREA) if f < 1 else base)
+        geo_img = engine._apply_geometry(np.ascontiguousarray(small, np.float32),
+                                         {**engine.DEFAULT_EDITS, **geo})
+        fuente = engine.mask_source(geo_img, loader.is_raw(path))
+        fuente = cv2.resize(fuente, (w, h), interpolation=cv2.INTER_AREA)
+        self._fuente_cache = (key, fuente)
+        return fuente
+
+    def on_point_picked(self, x, y):
+        if not self.range_pick_btn.isChecked():
+            return
+        m = self._current_mask()
+        if m is None or m.get("type") != "color_range":
+            self.range_pick_btn.setChecked(False)
+            return
+        pm = self.preview._item.pixmap()
+        scale = min(800.0 / max(pm.height(), pm.width(), 1), 1.0)
+        fuente = self._mask_fuente(max(int(pm.height() * scale), 1),
+                                   max(int(pm.width() * scale), 1))
+        if fuente is None:
+            return
+        muestra = engine.sample_lab(fuente, x, y)
+        sumar = bool(QApplication.keyboardModifiers() & Qt.ShiftModifier)
+        if sumar and m.get("samples"):
+            m["samples"].append(muestra)
+        else:
+            m["samples"] = [muestra]
+        self._save_masks()
+        self._sync_range_controls(m)
+        self._update_mask_overlay()
+        self.request_render()
+        n = len(m["samples"])
+        self.statusBar().showMessage(
+            f"Color elegido ({n} en la máscara). Mayús + clic añade otro; "
+            "Amplitud decide cuánto se parece lo que entra")
+
+    def on_range_slider(self, key, value, numero):
+        numero.setText(str(value))
+        m = self._current_mask()
+        if m is None or m.get("type") not in engine.RANGE_TYPES:
+            return
+        m[key] = float(value)
+        self.mask_save_timer.start()
+        self._throttle_overlay()
+        self._throttle_render()
+
+    def _sync_range_controls(self, m):
+        tipo = (m or {}).get("type")
+        es = tipo in engine.RANGE_TYPES
+        self.range_box.setVisible(es)
+        if tipo != "color_range" and self.range_pick_btn.isChecked():
+            self.range_pick_btn.setChecked(False)
+        if not es:
+            return
+        visibles = (("amount",) if tipo == "color_range"
+                    else ("lo", "hi", "soft"))
+        self.range_pick_row.setVisible(tipo == "color_range")
+        defecto = {"amount": 50, "lo": 70, "hi": 100, "soft": 15}
+        for key, (fila, slider, numero) in self.range_sliders.items():
+            fila.setVisible(key in visibles)
+            val = int(round(float(m.get(key, defecto[key]))))
+            slider.blockSignals(True)
+            slider.setValue(val)
+            slider.default_value = defecto[key]
+            slider.blockSignals(False)
+            numero.setText(str(val))
+        if tipo == "color_range":
+            cuadros = ""
+            for L, a, b in m.get("samples") or []:
+                rgb = cv2.cvtColor(np.array([[[L, a, b]]], np.float32),
+                                   cv2.COLOR_Lab2RGB)[0, 0]
+                c = QColor.fromRgbF(*[float(min(max(v, 0.0), 1.0)) for v in rgb])
+                cuadros += (f'<span style="background:{c.name()};">'
+                            '&nbsp;&nbsp;&nbsp;&nbsp;</span>&nbsp;')
+            self.range_swatches.setText(cuadros or
+                                        '<span style="color:#8a8a8a;">'
+                                        'Sin color: usa el cuentagotas</span>')
 
     def _create_mask(self, mask):
         mask.setdefault("invert", 0)
@@ -4905,7 +5099,7 @@ class MainWindow(QMainWindow):
 
     def on_mask_feather(self, value):
         m = self._current_mask()
-        if m is None or m.get("type") != "radial":
+        if m is None or m.get("type") not in ("radial", "poly"):
             return
         m["feather"] = float(value)
         self.mask_save_timer.start()
@@ -4984,7 +5178,14 @@ class MainWindow(QMainWindow):
                 return None
             return engine.transform_ai_map(base_map, self.current_edits, h, w)
 
-        wmap = engine.mask_weight(m, h, w, get_ai)
+        get_rango = None
+        if m.get("type") in engine.RANGE_TYPES:
+            fuente = self._mask_fuente(h, w)
+            if fuente is None:
+                self.preview.set_mask_overlay(None)
+                return
+            get_rango = engine.range_getter(fuente, h, w)
+        wmap = engine.mask_weight(m, h, w, get_ai, get_rango)
         if wmap is None:
             self.preview.set_mask_overlay(None)
             self.statusBar().showMessage("Máscara IA: calculando…")
@@ -5104,6 +5305,8 @@ class MainWindow(QMainWindow):
             "Haz clic en la foto sobre el color que quieras ajustar")
 
     def on_color_picked(self, color):
+        if self.range_pick_btn.isChecked():
+            return      # lo atiende on_point_picked
         if self.mix_target_btn.isChecked():
             h, sat, _v, _a = color.getHsvF()
             if sat < 0.06 or h < 0:

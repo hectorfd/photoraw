@@ -1590,11 +1590,115 @@ def _poly_weight(mask, h, w):
     return _smoothstep(firmada / (2.0 * radio) + 0.5).astype(np.float32)
 
 
-def mask_weight(mask, h, w, get_ai=None):
+# --- Mascaras de rango: eligen por lo que hay en la foto, no por donde ------
+RANGE_TYPES = ("lum_range", "color_range")
+
+
+def mask_source(img, is_raw):
+    """La foto tal como se ve sin ajustes (perfil Estandar por defecto), que
+    es sobre lo que eligen las mascaras de rango. Asi la mascara no se mueve
+    al tocar Exposicion o la propia receta de la mascara."""
+    if not is_raw:
+        return np.clip(img, 0.0, 1.0).astype(np.float32)
+    from photoraw import luz
+    x = _por_franjas(luz.revelar)(np.ascontiguousarray(img, np.float32))
+    lut = pchip_lut(PROFILE_BASE_CURVE, LUT_N).astype(np.float32)
+    return _leer_lut(x, lut)
+
+
+def source_lab(src):
+    """Lab (L 0..100) de la foto fuente, con un suavizado minimo para que el
+    grano no deje la mascara a puntos."""
+    lab = cv2.cvtColor(np.ascontiguousarray(src, np.float32), cv2.COLOR_RGB2Lab)
+    sigma = max(src.shape[:2]) * 0.0008
+    if sigma > 0.4:
+        lab = cv2.GaussianBlur(lab, (0, 0), sigma)
+    return lab
+
+
+def sample_lab(src, x, y, radio=0.004):
+    """Color Lab medio alrededor del punto (x, y) en 0..1 de la foto fuente."""
+    h, w = src.shape[:2]
+    r = max(1, int(radio * max(h, w)))
+    cx, cy = int(x * (w - 1)), int(y * (h - 1))
+    trozo = src[max(cy - r, 0):cy + r + 1, max(cx - r, 0):cx + r + 1]
+    lab = cv2.cvtColor(np.ascontiguousarray(trozo, np.float32), cv2.COLOR_RGB2Lab)
+    return [float(v) for v in lab.reshape(-1, 3).mean(0)]
+
+
+def range_weight(mask, lab):
+    """Peso 0..1 de una mascara de rango sobre `lab` (de `source_lab`).
+
+    lum_range: luz entre `lo` y `hi` (0..100), con `soft` de transicion.
+    color_range: parecido a alguno de los colores muestreados `samples`
+    ([L, a, b]); `amount` 0..100 = cuanto se aleja del color sin dejar de
+    entrar. Pesa sobre todo el color (a, b); la luz cuenta la mitad, para
+    que el mismo color en sombra y al sol entre igual."""
+    L = lab[..., 0]
+    if mask.get("type") == "lum_range":
+        lo = float(mask.get("lo", 70.0))
+        hi = float(mask.get("hi", 100.0))
+        soft = max(float(mask.get("soft", 15.0)), 0.5)
+        sube = (_smoothstep((L - lo + soft) / soft) if lo > 0.0
+                else np.ones_like(L))
+        baja = (_smoothstep((hi + soft - L) / soft) if hi < 100.0
+                else np.ones_like(L))
+        return (sube * baja).astype(np.float32)
+    muestras = mask.get("samples") or []
+    if not muestras:
+        return np.zeros(L.shape, np.float32)
+    tol = 3.0 + 0.30 * float(mask.get("amount", 50.0))
+    wmap = np.zeros(L.shape, np.float32)
+    a, b = lab[..., 1], lab[..., 2]
+    for Ls, As, Bs in muestras:
+        # en un color vivo manda el color; en uno casi gris (blanco de nube,
+        # cemento) solo la luz lo distingue del resto de grises
+        kL = 0.5 + 1.0 * float(1.0 - _smoothstep(np.hypot(As, Bs) / 15.0))
+        d = np.sqrt((a - As) ** 2 + (b - Bs) ** 2 + (kL * (L - Ls)) ** 2)
+        wmap = np.maximum(wmap, _smoothstep((1.5 * tol - d) / tol))
+    # un color con poca croma (casi gris) se confunde con todos los grises:
+    # si la muestra tiene color, lo gris queda fuera aunque este cerca
+    cs = max(float(np.hypot(m[1], m[2])) for m in muestras)
+    if cs > 8.0:
+        wmap *= _smoothstep(np.sqrt(a * a + b * b) / (0.35 * cs))
+    # bordes limpios: sigue los contornos de la foto
+    r = max(L.shape) * 0.006
+    wmap = _guided(np.ascontiguousarray(L / 100.0, np.float32),
+                   np.ascontiguousarray(wmap, np.float32), r, 1e-3)
+    return np.clip(wmap, 0.0, 1.0).astype(np.float32)
+
+
+def range_getter(src, gh, gw, region=None):
+    """`get_rango` para `mask_weight`: calcula sobre `src` (la foto fuente,
+    o el trozo de ella si hay `region`) y lo coloca en un mapa gh x gw."""
+    cache = {}
+
+    def get(mask):
+        if "lab" not in cache:
+            cache["lab"] = source_lab(src)
+        wm = range_weight(mask, cache["lab"])
+        if region is None:
+            return wm if wm.shape == (gh, gw) else cv2.resize(wm, (gw, gh))
+        _gh, _gw, oy, ox = region
+        full = np.zeros((gh, gw), np.float32)
+        hh = max(min(wm.shape[0], gh - oy), 0)
+        ww = max(min(wm.shape[1], gw - ox), 0)
+        full[oy:oy + hh, ox:ox + ww] = wm[:hh, :ww]
+        return full
+    return get
+
+
+def mask_weight(mask, h, w, get_ai=None, get_rango=None):
     """Mapa de peso 0..1 de una mascara para una imagen de h x w.
-    `get_ai(tipo)` provee el mapa de la segmentacion IA (o None)."""
+    `get_ai(tipo)` provee el mapa de la segmentacion IA (o None).
+    `get_rango(mascara)` provee el de las mascaras de rango de color/luz
+    (ver `range_weight`), que necesitan mirar la foto."""
     kind = mask.get("type")
-    if kind == "linear":
+    if kind in RANGE_TYPES:
+        wmap = get_rango(mask) if get_rango else None
+        if wmap is None:
+            return None
+    elif kind == "linear":
         x0, y0 = mask["x0"] * w, mask["y0"] * h
         x1, y1 = mask["x1"] * w, mask["y1"] * h
         dx, dy = x1 - x0, y1 - y0
@@ -1716,7 +1820,7 @@ def ai_source_map(ai_masks, kind):
     return ai_masks.get(kind)
 
 
-def _blend_ai_masked(img, e, ai_masks, denoised, faced, base):
+def _blend_ai_masked(img, e, ai_masks, denoised, faced, base, is_raw=False):
     """IA local por mascara: mezcla el resultado de la IA (ruido / rostros)
     solo en la zona de cada mascara. Va justo despues de la geometria, sobre
     la imagen base, igual que la mezcla global que hace RenderJob."""
@@ -1731,6 +1835,9 @@ def _blend_ai_masked(img, e, ai_masks, denoised, faced, base):
         return None if m0 is None else transform_ai_map(m0, e, h, w)
 
     orig = img       # base tras geometria, antes de cualquier mezcla IA
+    get_rango = None
+    if any(m.get("type") in RANGE_TYPES for m in todo):
+        get_rango = range_getter(mask_source(img, is_raw), h, w)
     den_geo = fac_geo = None
     for m in todo:
         a = m.get("adjust") or {}
@@ -1738,7 +1845,7 @@ def _blend_ai_masked(img, e, ai_masks, denoised, faced, base):
         a_fac = a.get("ai_face", 0.0) / 100.0
         if a_den <= 0 and a_fac <= 0:
             continue
-        wmap = mask_weight(m, h, w, get_ai)
+        wmap = mask_weight(m, h, w, get_ai, get_rango)
         if wmap is None:
             continue  # mascara IA sin su mapa calculado todavia
         if a_den > 0 and denoised is not None and denoised.shape == base.shape:
@@ -1903,8 +2010,9 @@ def _mask_recipe(sub, wmap, a, region=None, draft=False):
     np.clip(sub, 0.0, 1.0, out=sub)
 
 
-def _apply_masks(img, e, ai_masks=None, region=None):
-    """Ajustes locales: cada mascara aplica su receta pesada por su mapa."""
+def _apply_masks(img, e, ai_masks=None, region=None, fuente=None):
+    """Ajustes locales: cada mascara aplica su receta pesada por su mapa.
+    `fuente`: la foto sin ajustes (ver `mask_source`), para las de rango."""
     todo = [m for m in (e.get("masks") or [])
             if any((m.get("adjust") or {}).get(k) for k in MASK_ADJUST_KEYS)
             or mask_has_curve(m)]
@@ -1921,8 +2029,10 @@ def _apply_masks(img, e, ai_masks=None, region=None):
         m0 = ai_source_map(ai_masks, kind)
         return None if m0 is None else transform_ai_map(m0, e, gh, gw)
 
+    get_rango = (range_getter(fuente, gh, gw, region) if fuente is not None
+                 and any(m.get("type") in RANGE_TYPES for m in todo) else None)
     for m in todo:
-        wmap = mask_weight(m, gh, gw, get_ai)
+        wmap = mask_weight(m, gh, gw, get_ai, get_rango)
         if wmap is None:
             continue  # mascara IA sin su mapa calculado todavia
         if region:
@@ -2269,8 +2379,13 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
         img = np.ascontiguousarray(base)
         if np.may_share_memory(img, base):
             img = img.copy()   # apply_edits pinta encima; nunca sobre la base
+    # las mascaras de rango eligen sobre la foto SIN ajustes: se guarda aqui
+    fuente = (mask_source(img, is_raw)
+              if any(m.get("type") in RANGE_TYPES for m in e.get("masks") or [])
+              else None)
     if denoised is not None or faced is not None:
-        img = _blend_ai_masked(img, e, ai_masks, denoised, faced, base)
+        img = _blend_ai_masked(img, e, ai_masks, denoised, faced, base,
+                               is_raw=is_raw)
     _check(should_stop)
 
     # Perfil base y calibracion de camara: primero, definen el punto
@@ -2391,7 +2506,7 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
     _check(should_stop)
 
     # Mascaras con ajustes locales (degradados, pincel, sujeto/fondo IA)
-    img = _apply_masks(img, e, ai_masks, region)
+    img = _apply_masks(img, e, ai_masks, region, fuente)
     _check(should_stop)
 
     # Vista previa de la mascara de enfoque (Alt sobre el deslizador Mascara):
