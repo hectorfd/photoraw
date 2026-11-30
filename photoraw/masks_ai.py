@@ -134,3 +134,99 @@ def subject_mask(img):
     m = np.clip((m - 0.25) / 0.5, 0.0, 1.0)
     m = cv2.GaussianBlur(m, (0, 0), max(max(h, w) / 1400.0, 0.8))
     return np.clip(m, 0.0, 1.0)
+
+
+# --- Cielo -------------------------------------------------------------------
+# Modelo U2-Net entrenado solo para cielo (el que usa VGGT: SkySeg). Mira la
+# foto a 320 px, asi que el borde sale grueso; se afina despues con la foto
+# a tamano real (`sky_mask`).
+SKY_MODEL = MODEL_DIR / "skyseg.onnx"
+SKY_URL = "https://huggingface.co/JianyuanWang/skyseg/resolve/main/skyseg.onnx"
+
+
+def sky_available():
+    return _ok(SKY_MODEL)
+
+
+def download_sky(progress_cb=None):
+    """Baja el modelo de cielo (~170 MB) si falta."""
+    if sky_available():
+        return
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = SKY_MODEL.with_suffix(".onnx.tmp")
+
+    def hook(blocks, block_size, total):
+        if progress_cb and total > 0:
+            progress_cb(min(blocks * block_size / total, 1.0))
+
+    urllib.request.urlretrieve(SKY_URL, tmp, hook)
+    tmp.replace(SKY_MODEL)
+
+
+def _guided_gray(guia, mapa, r, eps):
+    """Filtro guiado clasico (guia en gris): el mapa toma los bordes de la
+    foto. `r` en pixeles."""
+    k = (2 * int(r) + 1,) * 2
+    media = lambda x: cv2.boxFilter(x, -1, k)  # noqa: E731
+    mi, mp = media(guia), media(mapa)
+    var = media(guia * guia) - mi * mi
+    cov = media(guia * mapa) - mi * mp
+    a = cov / (var + eps)
+    b = mp - a * mi
+    return media(a) * guia + media(b)
+
+
+def sky_mask(img):
+    """img: float32 RGB 0..1. Mapa float32 h x w en 0..1 (1 = cielo).
+
+    El modelo da la zona; el detalle (ramas, cables, el borde de un tejado)
+    lo pone la propia foto: en la franja dudosa se decide por parecido con
+    el color del cielo de alrededor, y el filtro guiado pega el borde a los
+    contornos reales."""
+    h, w = img.shape[:2]
+    vista = _para_ver(img)
+    # se trabaja a <= 1600 px y se sube al final: el borde ya lo da la foto
+    f = min(1.0, 1600.0 / max(h, w))
+    peq = (cv2.resize(vista, (max(int(w * f), 1), max(int(h * f), 1)),
+                      interpolation=cv2.INTER_AREA) if f < 1 else vista)
+    ph, pw = peq.shape[:2]
+    m = _run(SKY_MODEL, peq, 320, *_IMAGENET)
+    if float(m.max()) < 0.5 or float((m > 0.5).mean()) < 0.002:
+        return np.zeros((h, w), np.float32)     # no hay cielo
+
+    # color del cielo "de alrededor": media de lo seguro, difuminada lejos
+    seguro = (m > 0.85).astype(np.float32)
+    sigma = max(ph, pw) * 0.05
+    peso = cv2.GaussianBlur(seguro, (0, 0), sigma) + 1e-4
+    color = cv2.GaussianBlur(peq * seguro[..., None], (0, 0), sigma) / peso[..., None]
+    # dist. a ese color (el cielo es liso: lo que se aleja no es cielo)
+    d = np.sqrt(((peq - color) ** 2).sum(-1))
+    # un cielo con nubes tiene varios colores (azul, blanco, gris): ademas
+    # del de alrededor se mira el mas parecido de una paleta del cielo seguro
+    muestras = peq[seguro > 0]
+    if len(muestras) >= 50:
+        paso = max(1, len(muestras) // 20000)
+        muestras = np.ascontiguousarray(muestras[::paso], np.float32)
+        k = min(6, len(muestras))
+        _c, _l, paleta = cv2.kmeans(
+            muestras, k, None,
+            (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1e-3),
+            2, cv2.KMEANS_PP_CENTERS)
+        for c in paleta:
+            np.minimum(d, np.sqrt(((peq - c) ** 2).sum(-1)), out=d)
+    pinta = np.clip(1.0 - (d - 0.06) / 0.12, 0.0, 1.0)
+    # franja dudosa = cerca del borde del modelo; dentro y fuera manda el
+    # modelo, en la franja manda el color (dentro de lo que el modelo
+    # considera posible)
+    duda = np.clip(1.0 - np.abs(m - 0.5) * 2.0, 0.0, 1.0)
+    duda = cv2.dilate(duda, np.ones((5, 5), np.uint8),
+                      iterations=max(1, int(max(ph, pw) / 160)))
+    zona = cv2.dilate((m > 0.2).astype(np.float32), np.ones((3, 3), np.uint8),
+                      iterations=max(1, int(max(ph, pw) / 300)))
+    s = m * (1.0 - duda) + pinta * zona * duda
+    gris = peq @ np.array([0.299, 0.587, 0.114], np.float32)
+    s = _guided_gray(gris, s.astype(np.float32), max(2, max(ph, pw) // 500), 1e-4)
+    s = np.clip((s - 0.15) / 0.7, 0.0, 1.0).astype(np.float32)
+    if f < 1:
+        s = cv2.resize(s, (w, h), interpolation=cv2.INTER_LINEAR)
+    return s

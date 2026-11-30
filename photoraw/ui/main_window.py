@@ -223,7 +223,8 @@ MASK_SLIDERS = [row for _title, rows in MASK_SECTIONS for row in rows]
 
 MASK_TYPE_NAMES = {"linear": "Lineal", "radial": "Radial", "brush": "Pincel",
                    "poly": "Rectángulo", "subject": "Sujeto IA",
-                   "background": "Fondo IA", "color_range": "Rango de color",
+                   "background": "Fondo IA", "sky": "Cielo IA",
+                   "color_range": "Rango de color",
                    "lum_range": "Rango de luz"}
 
 # Mascaras de retrato (face_parse): zonas que se ofrecen en el menu
@@ -812,20 +813,31 @@ class AIJob(QRunnable):
 
 
 class MaskAIJob(AIJob):
-    """Segmenta el sujeto de la foto para las mascaras IA."""
+    """Segmenta el sujeto (o el cielo, con `kind="sky"`) de la foto para
+    las mascaras IA."""
+
+    def __init__(self, path, base, window, kind="subject"):
+        super().__init__(path, base, window)
+        self.kind = kind
 
     def run(self):
+        kind = self.kind
         if self.cancelled:
-            self.window.on_mask_ai_done(str(self.path), None)
+            self.window.on_mask_ai_done(str(self.path), None, kind)
             return
-        key = "subj2-" + diskcache.result_key(self.base)
+        prefijo = "sky1-" if kind == "sky" else "subj2-"
+        key = prefijo + diskcache.result_key(self.base)
         hit = diskcache.load_result(self.path, key)
         if hit is not None:
-            self.window.on_mask_ai_done(str(self.path), hit[0])
+            self.window.on_mask_ai_done(str(self.path), hit[0], kind)
             return
         try:
-            self.status("Máscara IA: analizando la foto…")
-            result = masks_ai.subject_mask(self.base)
+            if kind == "sky":
+                self.status("Máscara IA: buscando el cielo…")
+                result = masks_ai.sky_mask(self.base)
+            else:
+                self.status("Máscara IA: analizando la foto…")
+                result = masks_ai.subject_mask(self.base)
             diskcache.save_result(self.path, key, result)
         except ai.Cancelled:
             result = None
@@ -833,7 +845,7 @@ class MaskAIJob(AIJob):
         except Exception as exc:
             result = None
             self.status(f"Máscara IA: error — {exc}")
-        self.window.on_mask_ai_done(str(self.path), result)
+        self.window.on_mask_ai_done(str(self.path), result, kind)
 
 
 class FaceParseJob(AIJob):
@@ -2487,8 +2499,13 @@ class MainWindow(QMainWindow):
             face_menu.addAction(label,
                                 lambda p=part: self.add_face_mask(p))
         b_face.setMenu(face_menu)
+        b_sky = QPushButton(icon("mdi6.weather-partly-cloudy"), "Cielo (IA)")
+        b_sky.setToolTip("La IA encuentra el cielo, también entre ramas,\n"
+                         "cables y el borde de los tejados")
+        b_sky.clicked.connect(self.add_sky_mask)
         row2.addWidget(b_subj)
         row2.addWidget(b_back)
+        row2.addWidget(b_sky)
         row2.addWidget(b_face)
         v.addLayout(row2)
 
@@ -4138,6 +4155,12 @@ class MainWindow(QMainWindow):
                 and masks_ai.model_available()):
             self.mask_ai_running.add(path)
             self.pool.start(MaskAIJob(path, self.base_cache[path], self))
+        if (any(m.get("type") == "sky" for m in masks)
+                and cache.get("sky") is None
+                and (path, "sky") not in self.mask_ai_running
+                and masks_ai.sky_available()):
+            self.mask_ai_running.add((path, "sky"))
+            self.pool.start(MaskAIJob(path, self.base_cache[path], self, "sky"))
         if (any(m.get("type") == "face_part" for m in masks)
                 and cache.get("face_labels") is None
                 and path not in self.face_parse_running
@@ -5001,6 +5024,45 @@ class MainWindow(QMainWindow):
         self.pool.start(MaskAIJob(path, self.base_cache[path], self))
         self._update_busy()
 
+    def add_sky_mask(self):
+        self.ai_paused = False   # lo pides tu: se acabo la pausa
+        path = self.current_path
+        if not path or path not in self.base_cache:
+            return
+        if not masks_ai.sky_available():
+            if QMessageBox.question(
+                    self, APP_NAME,
+                    "Hace falta descargar el modelo de cielo (~170 MB) "
+                    "una sola vez.\n¿Descargar ahora?") != QMessageBox.Yes:
+                return
+            dl = QProgressDialog("Descargando modelo…", None, 0, 100, self)
+            dl.setWindowModality(Qt.WindowModal)
+            dl.setMinimumDuration(0)
+            try:
+                masks_ai.download_sky(
+                    lambda p: (dl.setValue(int(p * 100)),
+                               QApplication.processEvents()))
+            except Exception as exc:
+                dl.close()
+                QMessageBox.warning(self, APP_NAME, f"Falló la descarga: {exc}")
+                return
+            dl.close()
+        sky = (self.mask_ai_cache.get(path) or {}).get("sky")
+        if sky is not None:
+            if sky.max() > 0.5:
+                self._create_mask({"type": "sky"})
+            else:
+                self.statusBar().showMessage("No se encontró cielo en la foto")
+            return
+        self._pending_ai_mask = "sky"
+        # el cielo comparte el conjunto de trabajos del sujeto, con su
+        # propia clave, para que cuente como IA en marcha (aro, Detener IA)
+        if (path, "sky") in self.mask_ai_running:
+            return
+        self.mask_ai_running.add((path, "sky"))
+        self.pool.start(MaskAIJob(path, self.base_cache[path], self, "sky"))
+        self._update_busy()
+
     def _store_mask_ai(self, path, key, result):
         """Guarda un mapa IA en la cache por foto sin pisar los demas
         (sujeto y retrato conviven en la misma entrada)."""
@@ -5048,11 +5110,11 @@ class MainWindow(QMainWindow):
         self.pool.start(FaceParseJob(path, self.base_cache[path], self))
         self._update_busy()
 
-    def on_mask_ai_done(self, path, result):
+    def on_mask_ai_done(self, path, result, kind="subject"):
         # Llamado desde el hilo de trabajo: guarda y avisa por señal.
-        self.mask_ai_running.discard(path)
+        self.mask_ai_running.discard((path, "sky") if kind == "sky" else path)
         if result is not None:
-            self._store_mask_ai(path, "subject", result)
+            self._store_mask_ai(path, kind, result)
         self.signals.mask_ai_ready.emit(path)
 
     def on_face_parse_done(self, path, result):
@@ -5086,9 +5148,17 @@ class MainWindow(QMainWindow):
         self._update_busy()
         if path != self.current_path:
             return
-        if (self.mask_ai_cache.get(path) or {}).get("subject") is None:
+        cache = self.mask_ai_cache.get(path) or {}
+        pending = self._pending_ai_mask
+        clave = "sky" if pending == "sky" else "subject"
+        if pending and cache.get(clave) is None:
+            return      # llego el otro mapa; este sigue calculandose
+        if not pending and cache.get("subject") is None and cache.get("sky") is None:
             return
-        pending, self._pending_ai_mask = self._pending_ai_mask, None
+        self._pending_ai_mask = None
+        if pending == "sky" and cache["sky"].max() <= 0.5:
+            self.statusBar().showMessage("No se encontró cielo en la foto")
+            return
         if pending:
             self._create_mask({"type": pending})
             self.statusBar().showMessage("Máscara IA lista")
@@ -5984,6 +6054,11 @@ class MainWindow(QMainWindow):
                         path, "subj2-" + diskcache.result_key(base),
                         lambda b=base: masks_ai.subject_mask(b),
                         f"Máscara IA en {path.name}…", progress)
+                if "sky" in mask_types and masks_ai.sky_available():
+                    ai_masks["sky"] = self._export_ai_step(
+                        path, "sky1-" + diskcache.result_key(base),
+                        lambda b=base: masks_ai.sky_mask(b),
+                        f"Cielo IA en {path.name}…", progress)
                 if "face_part" in mask_types and face_parse.model_available():
                     ai_masks["face_labels"] = self._export_ai_step(
                         path, "fpl-" + diskcache.result_key(base),

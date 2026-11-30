@@ -1730,6 +1730,10 @@ def mask_weight(mask, h, w, get_ai=None, get_rango=None):
         if base_map is None:
             return None
         wmap = base_map if kind == "subject" else 1.0 - base_map
+    elif kind == "sky":
+        wmap = get_ai("sky") if get_ai else None
+        if wmap is None:
+            return None
     elif kind == "face_part":
         base_map = (get_ai("face_" + mask.get("part", "skin"))
                     if get_ai else None)
