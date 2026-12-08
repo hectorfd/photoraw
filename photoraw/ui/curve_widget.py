@@ -1,7 +1,7 @@
 """Widget interactivo de curva de puntos, estilo Lightroom."""
 import numpy as np
 from PySide6.QtCore import Qt, Signal, QPointF, QRectF
-from PySide6.QtGui import QPainter, QPen, QColor, QBrush
+from PySide6.QtGui import QPainter, QPen, QColor, QBrush, QPainterPath, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from photoraw.engine import pchip_lut
@@ -264,17 +264,33 @@ HIST_ZONES = (
 class HistogramWidget(QWidget):
     """Widget de histograma RGB + luminancia, estilo Lightroom.
 
+    Los tres canales se dibujan como curvas suaves que se SUMAN donde se
+    pisan, como en Lightroom: rojo + verde se ve amarillo, los tres juntos
+    blanco. Asi se lee de un vistazo que canal manda en cada tono.
+
+    Los triangulos de las esquinas avisan del recorte: se encienden (del
+    color del canal) si hay negros sin detalle o luces quemadas. Con un
+    clic se marcan en la foto: azul lo que se pierde en negro, rojo lo
+    quemado. Señal `clipToggled(lado, activo)`.
+
     Ademas de mirar, se puede tocar: al pasar el raton se ilumina la zona
     (Negros, Sombras, Exposicion, Luces, Blancos) y arrastrando a izquierda
     o derecha se mueve ese deslizador. Doble clic la devuelve a cero."""
 
     MARGIN = 4
+    TRI = 11          # lado de los triangulos de recorte
+    CLIP_MIN = 0.0005  # fraccion de pixeles para encender el aviso
+
+    clipToggled = Signal(str, bool)
 
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(80)
-        self.setMaximumHeight(100)
+        self.setMinimumHeight(90)
+        self.setMaximumHeight(120)
         self.setMouseTracking(True)
+        self._clip = {"low": (0.0, 0.0, 0.0), "high": (0.0, 0.0, 0.0)}
+        self.clip_on = {"low": False, "high": False}
+        self._marker = None       # valores (r, g, b) 0..1 del pixel mirado
         self._hist_r = None
         self._hist_g = None
         self._hist_b = None
@@ -292,6 +308,28 @@ class HistogramWidget(QWidget):
 
     # ---- interaccion ----
 
+    def _tri_at(self, pos):
+        """"low" / "high" si el punto cae en un triangulo de recorte."""
+        t = self.TRI + 6
+        if pos.y() > t:
+            return None
+        if pos.x() < t:
+            return "low"
+        if pos.x() > self.width() - t:
+            return "high"
+        return None
+
+    def set_clip(self, lado, activo):
+        if self.clip_on[lado] != activo:
+            self.clip_on[lado] = activo
+            self.update()
+            self.clipToggled.emit(lado, activo)
+
+    def set_marker(self, rgb):
+        """Marca en el histograma los valores del pixel bajo el raton."""
+        self._marker = None if rgb is None else tuple(float(v) for v in rgb)
+        self.update()
+
     def _zone_at(self, x):
         w = self.width() - 2 * self.MARGIN
         t = (x - self.MARGIN) / max(w, 1)
@@ -302,6 +340,10 @@ class HistogramWidget(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
+            return
+        lado = self._tri_at(event.position())
+        if lado is not None:
+            self.set_clip(lado, not self.clip_on[lado])
             return
         i = self._zone_at(event.position().x())
         entry = self._sliders.get(HIST_ZONES[i][0])
@@ -314,6 +356,12 @@ class HistogramWidget(QWidget):
     def mouseMoveEvent(self, event):
         x = event.position().x()
         if self._drag is None:
+            if self._tri_at(event.position()) is not None:
+                if self._hover is not None:
+                    self._hover = None
+                    self.update()
+                self.setCursor(Qt.PointingHandCursor)
+                return
             i = self._zone_at(x)
             if i != self._hover:
                 self._hover = i
@@ -338,6 +386,8 @@ class HistogramWidget(QWidget):
 
     def mouseDoubleClickEvent(self, event):
         """Doble clic en una zona: su ajuste vuelve a cero."""
+        if self._tri_at(event.position()) is not None:
+            return
         i = self._zone_at(event.position().x())
         entry = self._sliders.get(HIST_ZONES[i][0])
         if entry is not None:
@@ -372,6 +422,10 @@ class HistogramWidget(QWidget):
         self._hist_b = cuenta(flat[:, 2])
         lum = flat @ np.array([0.2126, 0.7152, 0.0722], np.float32)
         self._hist_lum = cuenta(np.clip(lum + 0.5, 0, 255).astype(np.uint8))
+        n = max(flat.shape[0], 1)
+        hs = (self._hist_r, self._hist_g, self._hist_b)
+        self._clip = {"low": tuple(float(h[0]) / n for h in hs),
+                      "high": tuple(float(h[255]) / n for h in hs)}
         self.update()
 
     @property
@@ -411,23 +465,50 @@ class HistogramWidget(QWidget):
             pt.end()
             return
         
-        def draw_hist(hist, color):
-            pt.setPen(Qt.NoPen)
-            pt.setBrush(QColor(color[0], color[1], color[2], 100))
-            
+        iw = w - 2 * margin
+        ih = h - 2 * margin
+
+        def curva(hist):
+            """Contorno suave del histograma (un pelin difuminado: las
+            barras de 1 nivel hacen dientes que no dicen nada)."""
+            v = np.minimum(hist / max_val, 1.0).astype(np.float64)
+            v = np.convolve(np.pad(v, 2, mode="edge"),
+                            [0.1, 0.2, 0.4, 0.2, 0.1], mode="valid")
+            poly = QPolygonF()
+            poly.append(QPointF(margin, h - margin))
             for i in range(256):
-                x = margin + int(i * (w - 2 * margin) / 256)
-                x_next = margin + int((i + 1) * (w - 2 * margin) / 256)
-                bar_w = max(x_next - x, 1)
-                bar_h = int(min(hist[i] / max_val, 1.0) * (h - 2 * margin))
-                if bar_h > 0:
-                    pt.drawRect(x, h - margin - bar_h, bar_w, bar_h)
-        
-        # Dibujar canales (RGB + luminancia)
-        draw_hist(self._hist_lum, (200, 200, 200))  # Luminancia primero (fondo)
-        draw_hist(self._hist_r, (220, 80, 80))  # Rojo
-        draw_hist(self._hist_g, (80, 180, 80))  # Verde
-        draw_hist(self._hist_b, (80, 120, 220)) # Azul
+                poly.append(QPointF(margin + (i + 0.5) * iw / 256.0,
+                                    h - margin - v[i] * ih))
+            poly.append(QPointF(w - margin, h - margin))
+            path = QPainterPath()
+            path.addPolygon(poly)
+            path.closeSubpath()
+            return path
+
+        pt.setPen(Qt.NoPen)
+        # luminancia de fondo, gris
+        pt.setBrush(QColor(150, 150, 150, 70))
+        pt.drawPath(curva(self._hist_lum))
+        # canales SUMADOS: donde se pisan sale amarillo, cian, magenta,
+        # y gris claro donde coinciden los tres
+        pt.setCompositionMode(QPainter.CompositionMode_Plus)
+        for hist, col in ((self._hist_r, QColor(150, 40, 40)),
+                          (self._hist_g, QColor(40, 135, 50)),
+                          (self._hist_b, QColor(45, 70, 160))):
+            pt.setBrush(col)
+            pt.drawPath(curva(hist))
+        pt.setCompositionMode(QPainter.CompositionMode_SourceOver)
+
+        # el pixel bajo el raton: una rayita por canal
+        if self._marker is not None:
+            for v, col in zip(self._marker, (QColor(255, 110, 110),
+                                             QColor(120, 230, 120),
+                                             QColor(120, 160, 255))):
+                x = margin + v * iw
+                pt.setPen(QPen(col, 1.2))
+                pt.drawLine(QPointF(x, margin), QPointF(x, h - margin))
+
+        self._paint_clip(pt, w)
 
         self._paint_zone(pt, w, h)
 
@@ -437,6 +518,26 @@ class HistogramWidget(QWidget):
         pt.drawRect(0, 0, w - 1, h - 1)
 
         pt.end()
+
+    def _paint_clip(self, pt, w):
+        """Triangulos de recorte: apagados si no se pierde nada; del
+        color de los canales recortados si si. Con borde blanco si estan
+        marcando la foto."""
+        t = self.TRI
+        m = self.MARGIN
+        for lado, (x0, dx) in (("low", (m, 1)), ("high", (w - m, -1))):
+            fr = self._clip[lado]
+            on = [f > self.CLIP_MIN for f in fr]
+            if any(on):
+                col = QColor(*(235 if o else 60 for o in on))
+            else:
+                col = QColor(70, 70, 70)
+            tri = QPolygonF([QPointF(x0, m), QPointF(x0 + dx * t, m),
+                             QPointF(x0, m + t)])
+            pt.setBrush(col)
+            pt.setPen(QPen(QColor(255, 255, 255), 1.3) if self.clip_on[lado]
+                      else QPen(QColor(20, 20, 20), 1))
+            pt.drawPolygon(tri)
 
     def _paint_zone(self, pt, w, h):
         """Zona bajo el raton (o la que arrastras): velo claro + su nombre y

@@ -6,6 +6,7 @@ Historial de decisiones (para no repetir el camino):
   (la "estatica" en fotos oscuras era el modelo, no el backend).
 - SCUNet + CUDA: estable y de la mejor calidad. CPU como respaldo.
 """
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -88,6 +89,33 @@ def _setup_dll_paths():
                 os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
 
 
+def _fp16_model():
+    """Copia del modelo en media precision (fp16), creada una sola vez.
+
+    La 4070 tiene nucleos dedicados a fp16: medido en IMG_3210 (12 MP),
+    el Ruido IA paso de 30,6 s a 14,9 s, con una diferencia maxima de
+    0,001 (un cuarto de escalon de un JPEG): a ojo, la misma foto.
+    Entrada y salida siguen en fp32, asi que el resto no cambia.
+    Si algo falla, devuelve None y se usa el modelo normal."""
+    fp16 = DENOISE_MODEL.with_name(DENOISE_MODEL.stem + "-fp16.onnx")
+    if fp16.exists() and fp16.stat().st_mtime >= DENOISE_MODEL.stat().st_mtime:
+        return fp16
+    try:
+        import onnx
+        from onnxconverter_common import float16
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            m16 = float16.convert_float_to_float16(
+                onnx.load(str(DENOISE_MODEL)), keep_io_types=True)
+        tmp = fp16.with_suffix(".onnx.tmp")
+        onnx.save(m16, str(tmp))
+        tmp.replace(fp16)
+        return fp16
+    except Exception:
+        return None
+
+
 def _get_session():
     global _session
     if _session is None:
@@ -99,8 +127,11 @@ def _get_session():
                 ort.preload_dlls()
             except Exception:
                 pass
+        modelo = DENOISE_MODEL
+        if "CUDAExecutionProvider" in ort.get_available_providers():
+            modelo = _fp16_model() or DENOISE_MODEL   # en CPU fp16 va peor
         _session = ort.InferenceSession(
-            str(DENOISE_MODEL), sess_options=_make_options(),
+            str(modelo), sess_options=_make_options(),
             providers=_providers())
         # Calentamiento
         name = _session.get_inputs()[0].name
@@ -160,8 +191,20 @@ def _tile_is_bad(x_in, y_out):
     return float(lap_out) > float(lap_in) * 1.5 + 1e-4
 
 
+# Un mosaico cada vez en la grafica. Varios hilos (la vista previa, el
+# adelanto para exportar, la exportacion) pidiendo a la vez a la misma sesion
+# se pisaban: el 2026-12-08 una exportacion se quedo media hora en 1 % con la
+# tarjeta al 99 % de calculo. Por turnos, cada uno avanza mosaico a mosaico.
+_gpu_turno = threading.Lock()
+
+
 def _run_tile(x_in, input_name):
     """Ejecuta un mosaico con verificacion: GPU -> reintento -> CPU."""
+    with _gpu_turno:
+        return _run_tile_sin_turno(x_in, input_name)
+
+
+def _run_tile_sin_turno(x_in, input_name):
     sess = _get_session()
     y = sess.run(None, {input_name: x_in})[0]
     if _tile_is_bad(x_in, y):

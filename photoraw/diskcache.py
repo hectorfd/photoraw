@@ -211,6 +211,32 @@ def save_result(path, kind, arr, meta=0):
         _write_atomic(entry, lambda f: np.savez(f, arr=arr, f01=f01, meta=meta))
 
 
+def _edited_entry(path, edits):
+    huella = hashlib.sha1(json.dumps(edits, sort_keys=True, default=str)
+                          .encode("utf-8")).hexdigest()[:16]
+    return _entry(path, "ethumb-" + huella, "jpg")
+
+
+def load_edited_thumb(path, edits):
+    """Bytes JPEG de la miniatura del REVELADO con estos ajustes, o None.
+    La clave lleva la huella de los ajustes: si los cambias, no vale."""
+    entry = _edited_entry(path, edits)
+    if entry is None or not entry.exists():
+        return None
+    try:
+        data = entry.read_bytes()
+        _touch(entry)
+        return data
+    except OSError:
+        return None
+
+
+def save_edited_thumb(path, edits, jpeg_bytes):
+    entry = _edited_entry(path, edits)
+    if entry is not None and jpeg_bytes:
+        _write_atomic(entry, lambda f: f.write(jpeg_bytes))
+
+
 def thumb_jpeg(path):
     """Bytes JPEG de la miniatura (320 px), con cache en disco.
     Devuelve None si la foto no se puede leer."""

@@ -230,3 +230,66 @@ def sky_mask(img):
     if f < 1:
         s = cv2.resize(s, (w, h), interpolation=cv2.INTER_LINEAR)
     return s
+
+
+# ---- Rango de profundidad -------------------------------------------------
+# Depth Anything V2 (version pequena, licencia Apache 2.0): estima a que
+# distancia esta cada punto de la foto a partir de UNA sola imagen. No da
+# metros, da un orden (esto esta mas cerca que aquello), que es justo lo que
+# hace falta para elegir "lo cercano" o "lo lejano" como Lightroom.
+DEPTH_MODEL = MODEL_DIR / "depth-anything-v2-small.onnx"
+DEPTH_URL = ("https://huggingface.co/onnx-community/depth-anything-v2-small"
+             "/resolve/main/onnx/model.onnx")
+
+
+def depth_available():
+    return _ok(DEPTH_MODEL)
+
+
+def download_depth(progress_cb=None):
+    """Baja el modelo de profundidad (~100 MB) si falta."""
+    if depth_available():
+        return
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = DEPTH_MODEL.with_suffix(".onnx.tmp")
+
+    def hook(blocks, block_size, total):
+        if progress_cb and total > 0:
+            progress_cb(min(blocks * block_size / total, 1.0))
+
+    urllib.request.urlretrieve(DEPTH_URL, tmp, hook)
+    tmp.replace(DEPTH_MODEL)
+
+
+def depth_map(img):
+    """img: float32 RGB 0..1. Mapa float32 h x w en 0..1: 0 = lo mas
+    cercano, 1 = lo mas lejano (el cielo, el horizonte).
+
+    El modelo mira la foto a ~518 px (su tamano de trabajo); el mapa sale
+    suave y se le pegan los bordes de la foto con el filtro guiado, para
+    que la separacion entre una casa y el monte de detras no sea un borron."""
+    h, w = img.shape[:2]
+    vista = _para_ver(img)
+    # lado largo 518 y ambos lados multiplos de 14 (lo pide la red)
+    f = 518.0 / max(h, w)
+    th = max(14, int(round(h * f / 14.0)) * 14)
+    tw = max(14, int(round(w * f / 14.0)) * 14)
+    x = cv2.resize(vista, (tw, th), interpolation=cv2.INTER_AREA)
+    x = (x - np.array(_IMAGENET[0], np.float32)) / np.array(_IMAGENET[1], np.float32)
+    x = np.ascontiguousarray(x.transpose(2, 0, 1)[None], np.float32)
+    ses = _get_session(DEPTH_MODEL)
+    out = ses.run(None, {ses.get_inputs()[0].name: x})[0]
+    inv = np.squeeze(out).astype(np.float32)   # mas alto = mas CERCA
+    # a escala 0..1 sin que un punto suelto mande: percentiles
+    lo, hi = np.percentile(inv, [1.0, 99.0])
+    cerca = np.clip((inv - lo) / max(float(hi - lo), 1e-6), 0.0, 1.0)
+    lejos = 1.0 - cerca
+    # al tamano de trabajo de las mascaras (<= 1600 px) con el borde de la foto
+    g = min(1.0, 1600.0 / max(h, w))
+    gw, gh = max(int(w * g), 1), max(int(h * g), 1)
+    guia = cv2.cvtColor(cv2.resize(vista, (gw, gh), interpolation=cv2.INTER_AREA),
+                        cv2.COLOR_RGB2GRAY)
+    mapa = cv2.resize(lejos, (gw, gh), interpolation=cv2.INTER_CUBIC)
+    mapa = _guided_gray(guia, mapa, max(2, int(max(gw, gh) / 300)), 1e-3)
+    mapa = np.clip(mapa, 0.0, 1.0)
+    return cv2.resize(mapa, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)

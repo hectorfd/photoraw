@@ -16,3 +16,8 @@ lensfunpy>=1.18        # correccion de lente (distorsion, vineteado, CA);
 # tienes tarjeta compatible, cambia esta linea por 'onnxruntime' y todo
 # funciona igual pero por procesador, mas despacio.
 onnxruntime>=1.20
+# Convierte el modelo de Ruido IA a media precision (fp16): el doble de
+# rapido en la grafica. Sin esto se usa el modelo normal.
+onnxconverter-common>=1.14
+# Revelado en la tarjeta grafica (en preparacion)
+cupy-cuda12x>=13

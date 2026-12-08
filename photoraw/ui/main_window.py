@@ -1,13 +1,17 @@
 """PhotoRAW - editor RAW simple y personalizable."""
+import copy
 import json
+import math
 import sys
+import threading
 from collections import OrderedDict
 from pathlib import Path
 
 import cv2
 import numpy as np
 from PySide6.QtCore import (Qt, QObject, QRunnable, QThreadPool, QTimer,
-                            Signal, QSize, QPointF, QRectF)
+                            Signal, QSize, QPointF, QRectF, QBuffer,
+                            QIODevice, QThread)
 from PySide6.QtGui import (QAction, QImage, QPixmap, QIcon, QKeySequence,
                            QColor, QPainter, QShortcut)
 from PySide6.QtWidgets import (
@@ -29,6 +33,8 @@ from photoraw import (ai, diskcache, engine, face_parse, faces, generative,
 from photoraw import ajustes, wb
 from photoraw.edits import EditStore
 from photoraw.ui.curve_widget import CurveWidget, HistogramWidget
+from photoraw.ui.scopes import VectorscopeWidget
+from photoraw.ui.depth_range import DepthRangeWidget
 
 APP_NAME = "PhotoRAW"
 
@@ -225,7 +231,8 @@ MASK_TYPE_NAMES = {"linear": "Lineal", "radial": "Radial", "brush": "Pincel",
                    "poly": "Rectángulo", "subject": "Sujeto IA",
                    "background": "Fondo IA", "sky": "Cielo IA",
                    "color_range": "Rango de color",
-                   "lum_range": "Rango de luz"}
+                   "lum_range": "Rango de luz",
+                   "depth": "Rango de profundidad"}
 
 # Mascaras de retrato (face_parse): zonas que se ofrecen en el menu
 FACE_PART_NAMES = [("skin", "Piel"), ("hair", "Cabello"), ("brows", "Cejas"),
@@ -234,6 +241,7 @@ FACE_PART_LABELS = dict(FACE_PART_NAMES)
 
 PROFILE_OPTIONS = [
     ("Estándar",           "standard"),
+    ("RAW auténtico",      "authentic"),
     ("Vívido",             "vivid"),
     ("Retrato",            "portrait"),
     ("Paisaje",            "landscape"),
@@ -298,8 +306,49 @@ PC_SLIDERS = [
 ]
 
 CROP_SLIDERS = [
-    ("straighten", "Enderezar", -450, 450, 10.0),
+    # el deslizador de Enderezar no es lineal (ver _straighten_*): la
+    # escala 1.0 de aqui no se usa
+    ("straighten", "Enderezar", -1000, 1000, 1.0),
 ]
+
+STRAIGHTEN_MAX = 45.0
+
+
+def _straighten_from_pos(p):
+    """Posicion del deslizador (-1000..1000) -> grados.
+
+    Antes era lineal: ±45 grados en un deslizador de ~200 px, medio grado
+    por pixel, y casi siempre se endereza 1-3 grados. Ahora es cubica:
+    fina en el centro (de -5 a 5 ocupa casi la mitad del recorrido, unas
+    centesimas por pixel) y gruesa en los extremos, donde aun llega a 45."""
+    t = p / 1000.0
+    return round(math.copysign(STRAIGHTEN_MAX * abs(t) ** 3, t), 2)
+
+
+def _straighten_to_pos(deg):
+    d = max(-STRAIGHTEN_MAX, min(STRAIGHTEN_MAX, float(deg)))
+    return int(round(math.copysign((abs(d) / STRAIGHTEN_MAX) ** (1 / 3), d) * 1000))
+
+
+def _straighten_text(deg):
+    return f"{deg:.1f}°".replace(".", ",").replace("-0,0", "0,0")
+
+
+def level_correction(x1, y1, x2, y2):
+    """Giro (grados, como `straighten`) que deja horizontal -- o vertical,
+    si se trazo mas de pie que tumbada -- la linea de (x1,y1) a (x2,y2) en
+    pixeles de la foto ya enderezada (y hacia abajo). None si es un punto."""
+    dx, dy = x2 - x1, y2 - y1
+    if math.hypot(dx, dy) < 4:
+        return None
+    theta = math.degrees(math.atan2(-dy, dx))   # como se ve: antihorario +
+    if theta > 90:
+        theta -= 180
+    elif theta <= -90:
+        theta += 180
+    if abs(theta) > 45:                          # estructura vertical
+        theta -= math.copysign(90.0, theta)
+    return -theta
 
 # (etiqueta, valor, para que sirve, explicacion larga del tooltip)
 ASPECT_RATIOS = [
@@ -428,6 +477,15 @@ class NoWheelSlider(QSlider):
 
 
 class NoWheelCombo(QComboBox):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # que el texto mas largo de la lista no ensanche el panel lateral
+        # (lo cortaba por la derecha): la caja se estrecha a lo que haya,
+        # y la lista desplegada sigue enseñando los nombres enteros
+        self.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(8)
+
     def wheelEvent(self, event):
         event.ignore()
 
@@ -498,6 +556,7 @@ def np_to_qimage(arr):
 
 class Signals(QObject):
     thumb_ready = Signal(str, QImage)
+    edited_thumb_ready = Signal(str, QImage)
     preview_ready = Signal(str, int, QImage, object)
     # vista de detalle: ruta, gen, imagen del trozo y (x0, y0, ancho, alto)
     # de la foto completa en la que encaja
@@ -622,14 +681,30 @@ class BusyChip(QWidget):
         pt.end()
 
 
-class ThumbJob(QRunnable):
-    """Genera miniaturas de todas las fotos de la carpeta en segundo plano."""
+def _jpeg_bytes(qimage):
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    qimage.save(buf, "JPG", 88)
+    return bytes(buf.data())
 
-    def __init__(self, files, signals, cancel_flag):
+
+class ThumbJob(QRunnable):
+    """Genera miniaturas de todas las fotos de la carpeta en segundo plano.
+
+    Dos pasadas. Primero la de la camara de cada foto (rapida). Despues,
+    para las fotos EDITADAS, la del revelado: se lee del disco si ya se hizo
+    con esos mismos ajustes, y si no se revela en pequeno, de una en una y
+    con prioridad baja, para no frenar lo que estes haciendo. Antes la del
+    revelado solo existia en memoria y al abrir la carpeta las editadas se
+    veian como salieron de la camara hasta pulsar en cada una.
+    `edited`: {ruta: ajustes guardados} de las fotos con edicion."""
+
+    def __init__(self, files, signals, cancel_flag, edited=None):
         super().__init__()
         self.files = files
         self.signals = signals
         self.cancel_flag = cancel_flag
+        self.edited = edited or {}
 
     def run(self):
         for path in self.files:
@@ -642,6 +717,38 @@ class ThumbJob(QRunnable):
                 if not img.isNull():
                     img = img.scaled(320, 320, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self.signals.thumb_ready.emit(str(path), img)
+            edits = self.edited.get(str(path))
+            if edits:
+                data = diskcache.load_edited_thumb(path, edits)
+                if data:
+                    self.signals.edited_thumb_ready.emit(
+                        str(path), QImage.fromData(data))
+        faltan = [p for p in self.files if self.edited.get(str(p))
+                  and diskcache.load_edited_thumb(p, self.edited[str(p)]) is None]
+        if not faltan:
+            return
+        QThread.currentThread().setPriority(QThread.LowestPriority)
+        for path in faltan:
+            if self.cancel_flag["stop"]:
+                return
+            edits = self.edited[str(path)]
+            try:
+                base = loader.load_preview(path, max_side=640)
+                full = engine.full_edits(edits)
+                out = engine.apply_edits(
+                    base, full, is_raw=loader.is_raw(path),
+                    camera=loader.camera_tones(path),
+                    wb_color=wb.camera_color(path))
+                out = np.ascontiguousarray(out)
+                h, w = out.shape[:2]
+                img = QImage(out.data, w, h, w * 3,
+                             QImage.Format_RGB888).copy()
+                img = img.scaled(320, 320, Qt.KeepAspectRatio,
+                                 Qt.SmoothTransformation)
+                diskcache.save_edited_thumb(path, edits, _jpeg_bytes(img))
+                self.signals.edited_thumb_ready.emit(str(path), img)
+            except Exception:
+                continue   # sin miniatura editada: se queda la de la camara
 
 
 class DecodeJob(QRunnable):
@@ -825,7 +932,7 @@ class MaskAIJob(AIJob):
         if self.cancelled:
             self.window.on_mask_ai_done(str(self.path), None, kind)
             return
-        prefijo = "sky1-" if kind == "sky" else "subj2-"
+        prefijo = {"sky": "sky1-", "depth": "dep1-"}.get(kind, "subj2-")
         key = prefijo + diskcache.result_key(self.base)
         hit = diskcache.load_result(self.path, key)
         if hit is not None:
@@ -835,6 +942,9 @@ class MaskAIJob(AIJob):
             if kind == "sky":
                 self.status("Máscara IA: buscando el cielo…")
                 result = masks_ai.sky_mask(self.base)
+            elif kind == "depth":
+                self.status("Máscara IA: calculando la profundidad…")
+                result = masks_ai.depth_map(self.base)
             else:
                 self.status("Máscara IA: analizando la foto…")
                 result = masks_ai.subject_mask(self.base)
@@ -856,7 +966,7 @@ class FaceParseJob(AIJob):
         if self.cancelled:
             self.window.on_face_parse_done(str(self.path), None)
             return
-        key = "fpl-" + diskcache.result_key(self.base)
+        key = "fpl2-" + diskcache.result_key(self.base)
         hit = diskcache.load_result(self.path, key)
         if hit is not None:
             self.window.on_face_parse_done(str(self.path), hit[0])
@@ -913,19 +1023,41 @@ class AIDenoiseFullJob(QRunnable):
     Usa el mismo testigo de parada que el resto de la IA: si pulsas
     Detener, este trabajo se corta igual que los demas."""
 
+    # de uno en uno: pasando por varias fotos se juntaban varios a la vez
+    _uno = threading.Lock()
+
     def __init__(self, path, window):
         super().__init__()
         self.path = Path(path)
         self.window = window
         self.token = window.ai_cancel
 
+    def _sobra(self):
+        """Ya no hace falta: Detener, otra foto en pantalla, o exportando
+        (la exportacion calcula lo suyo y no debe esperar a este)."""
+        return (self.token["stop"]
+                or getattr(self.window, "exporting", False)
+                or str(self.window.current_path) != str(self.path))
+
     def run(self):
+        while not self._uno.acquire(timeout=0.5):
+            if self._sobra():
+                self.window.signals.ai_full_ready.emit(str(self.path))
+                return
         try:
+            self._run()
+        finally:
+            self._uno.release()
+
+    def _run(self):
+        try:
+            if self._sobra():
+                raise ai.Cancelled()
             base = loader.load_full(self.path)
             key = "den2-" + diskcache.result_key(base)
             if diskcache.load_result(self.path, key) is None:
                 def cb(p):
-                    if self.token["stop"]:
+                    if self._sobra():
                         raise ai.Cancelled()
                     self.window.signals.ai_status.emit(
                         f"Preparando exportación de {self.path.name}… "
@@ -1111,6 +1243,12 @@ class PhotoView(QGraphicsView):
     maskDrawn = Signal(str, dict)
     maskDragging = Signal(str, dict)  # mientras dibujas: mascara de mentira
     maskEdited = Signal(bool)  # True mientras se arrastra, False al soltar
+    # el raton pasa por la foto (0..1 de la foto) / sale de ella: para leer
+    # el color del pixel en el histograma y el vectorscopio
+    hoverPoint = Signal(float, float)
+    hoverLeft = Signal()
+    # nivelar: linea trazada sobre la foto, en pixeles de la foto
+    levelDrawn = Signal(float, float, float, float)
 
     _HANDLES = ["tl", "t", "tr", "l", "r", "bl", "b", "br"]
     _CURSORS = {"tl": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor,
@@ -1148,6 +1286,10 @@ class PhotoView(QGraphicsView):
         self._mask_overlay_item = QGraphicsPixmapItem()
         self._mask_overlay_item.setZValue(1.5)
         self._scene.addItem(self._mask_overlay_item)
+        # aviso de recorte (negros en azul, quemado en rojo)
+        self._clip_overlay_item = QGraphicsPixmapItem()
+        self._clip_overlay_item.setZValue(1.6)
+        self._scene.addItem(self._clip_overlay_item)
         # tiradores para editar la mascara (mover / estirar)
         guide_pen = QPen(QColor(255, 255, 255, 200))
         guide_pen.setCosmetic(True)
@@ -1294,10 +1436,16 @@ class PhotoView(QGraphicsView):
         if keep_view:
             center = self.mapToScene(self.viewport().rect().center())
         self._item.setPixmap(pixmap)
+        self._item.setRotation(0.0)     # el giro en vivo ya va revelado
+        self._item.setScale(1.0)
         self._scene.setSceneRect(self._item.boundingRect())
         self._has_photo = True
         if size_changed:
-            self._reset_overlay()
+            # mismo trabajo a otra resolucion (borrador <-> calidad completa,
+            # o llega el revelado con la IA): los trazos van en 0..1, asi que
+            # se CONSERVAN y se repintan. Antes se borraban, y si llegaba
+            # mientras pintabas, el trazo de Añadir/Restar se perdia entero
+            self._resize_overlay()
         if fit:
             self._fit = True
         if self._fit:
@@ -1314,6 +1462,23 @@ class PhotoView(QGraphicsView):
             self.zoomChanged.emit(self.transform().m11())
 
     # ---- pincel corrector ----
+
+    def _resize_overlay(self):
+        strokes, current = self._strokes, self._current
+        self._reset_overlay()
+        self._strokes, self._current = strokes, current
+        if self._overlay is None:
+            return
+        w = self._item.pixmap().width()
+        h = self._item.pixmap().height()
+        radio = self._brush_radius
+        for st in strokes + ([current] if current else []):
+            r, pts = st[0], st[1]
+            self._brush_radius = max(r * max(w, h), 1.0)
+            qp = [QPointF(x * w, y * h) for x, y in pts]
+            for a, b in zip(qp, qp[1:] or qp):
+                self._draw_segment(a, b)
+        self._brush_radius = radio
 
     def _reset_overlay(self):
         self._strokes = []
@@ -1356,6 +1521,13 @@ class PhotoView(QGraphicsView):
         elif not (self._brush_mode or self._picker_mode or self._crop_mode):
             self.setDragMode(QGraphicsView.ScrollHandDrag)
             self.setCursor(Qt.ArrowCursor)
+
+    def set_clip_overlay(self, image, scale=1.0):
+        if image is None or image.isNull():
+            self._clip_overlay_item.setPixmap(QPixmap())
+        else:
+            self._clip_overlay_item.setPixmap(QPixmap.fromImage(image))
+            self._clip_overlay_item.setScale(scale)
 
     def set_mask_overlay(self, image, scale=1.0):
         """El velo se calcula a resolucion reducida y la GPU lo escala."""
@@ -1541,6 +1713,41 @@ class PhotoView(QGraphicsView):
     def _crop_items(self):
         return (self._shade_items + [self._crop_border]
                 + self._grid_items + self._handle_items)
+
+    def set_live_rotation(self, deg, angle_total=None):
+        """Gira la foto YA REVELADA en pantalla, al instante, mientras
+        arrastras Enderezar (revelar en cada paso tardaba y daba tirones).
+        Se amplia lo justo para que no asomen esquinas vacias, como hace
+        el revelado de verdad. Al soltar se revela y esto vuelve a 0."""
+        pm = self._item.pixmap()
+        if pm.isNull():
+            return
+        w, h = pm.width(), pm.height()
+        self._item.setTransformOriginPoint(w / 2.0, h / 2.0)
+        self._item.setRotation(deg)
+        a = math.radians(abs(deg))
+        c, s_ = math.cos(a), math.sin(a)
+        escala = max((w * c + h * s_) / w, (w * s_ + h * c) / h) if deg else 1.0
+        self._item.setScale(escala)
+
+    def set_level_mode(self, on):
+        """Herramienta de nivelar: arrastras sobre algo que deberia estar
+        recto (horizonte, una pared, un poste) y se endereza segun esa linea."""
+        self._level_mode = on
+        self._level_start = None
+        if getattr(self, "_level_line", None) is None:
+            self._level_line = self._scene.addLine(0, 0, 0, 0)
+            self._level_line.setZValue(5)
+            pen = QPen(QColor(255, 210, 60), 0)
+            pen.setCosmetic(True)
+            pen.setWidthF(2.0)
+            self._level_line.setPen(pen)
+        self._level_line.hide()
+        if on:
+            self.setDragMode(QGraphicsView.NoDrag)
+            self.setCursor(Qt.CrossCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
 
     def set_crop_mode(self, on):
         self._crop_mode = on
@@ -1731,6 +1938,7 @@ class PhotoView(QGraphicsView):
 
     def leaveEvent(self, event):
         self._cursor_item.hide()
+        self.hoverLeft.emit()
         super().leaveEvent(event)
 
     def has_strokes(self):
@@ -1794,6 +2002,13 @@ class PhotoView(QGraphicsView):
         self.zoomChanged.emit(target)
 
     def mousePressEvent(self, event):
+        if (getattr(self, "_level_mode", False) and self._has_photo
+                and event.button() == Qt.LeftButton):
+            self._level_start = self.mapToScene(event.position().toPoint())
+            self._level_line.setLine(self._level_start.x(), self._level_start.y(),
+                                     self._level_start.x(), self._level_start.y())
+            self._level_line.show()
+            return
         if self._mask_draw and self._has_photo and event.button() == Qt.LeftButton:
             self._mask_drag = self.mapToScene(event.position().toPoint())
             return
@@ -1832,6 +2047,19 @@ class PhotoView(QGraphicsView):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        if self._has_photo:
+            pos = self.mapToScene(event.position().toPoint())
+            pw = self._item.pixmap().width()
+            ph = self._item.pixmap().height()
+            if pw and ph and 0 <= pos.x() < pw and 0 <= pos.y() < ph:
+                self.hoverPoint.emit(pos.x() / pw, pos.y() / ph)
+            else:
+                self.hoverLeft.emit()
+        if getattr(self, "_level_start", None) is not None:
+            pos = self.mapToScene(event.position().toPoint())
+            a = self._level_start
+            self._level_line.setLine(a.x(), a.y(), pos.x(), pos.y())
+            return
         if self._mask_draw and self._mask_drag is not None:
             self._preview_mask_drag(self.mapToScene(event.position().toPoint()))
             return
@@ -1861,6 +2089,13 @@ class PhotoView(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if getattr(self, "_level_start", None) is not None:
+            a = self._level_start
+            b = self.mapToScene(event.position().toPoint())
+            self._level_start = None
+            self._level_line.hide()
+            self.levelDrawn.emit(a.x(), a.y(), b.x(), b.y())
+            return
         if self._mask_draw and self._mask_drag is not None:
             self._finish_mask_drag(self.mapToScene(event.position().toPoint()))
             return
@@ -1912,6 +2147,9 @@ class MainWindow(QMainWindow):
         self.fast_pool.setMaxThreadCount(2)
         self.signals = Signals()
         self.signals.thumb_ready.connect(self.on_thumb_ready)
+        self.signals.edited_thumb_ready.connect(
+            lambda path, img: self._update_film_icon(path, img, rendered=True,
+                                                     save=False))
         self.signals.preview_ready.connect(self.on_preview_ready)
         self.signals.detail_ready.connect(self.on_detail_ready)
         self.signals.detail_done.connect(self._on_detail_done)
@@ -1986,6 +2224,7 @@ class MainWindow(QMainWindow):
         self.mask_ai_cache = {}           # path -> {"subject": mapa 0..1}
         self.mask_ai_running = set()
         self._pending_ai_mask = None      # tipo de mascara esperando su mapa
+        self._intersect_target = None     # mascara que recibe el siguiente componente
         self.face_parse_running = set()
         self._pending_face_part = None    # zona de retrato esperando su mapa
         self.mask_brush_on = False
@@ -2103,6 +2342,7 @@ class MainWindow(QMainWindow):
             self.profile_combo.addItem(label)
         self.profile_combo.setToolTip(
             "Punto de partida del revelado, antes de tus ajustes:\n"
+            "RAW auténtico da color natural y suave, con la piel cálida;\n"
             "Vívido satura, Retrato cuida la piel, Paisaje realza verdes y\n"
             "cielos.\n\n"
             "RAW (sin perfil) no interpreta nada: te da el archivo tal como\n"
@@ -2215,11 +2455,26 @@ class MainWindow(QMainWindow):
                  hue_color(base_hue, s=1.0)])
 
         # --- histograma ---
-        hist_box = QGroupBox("Histograma")
+        hist_box = QGroupBox("Histograma / Vectorscopio")
         hist_layout = QVBoxLayout(hist_box)
         hist_layout.setContentsMargins(4, 4, 4, 4)
         self.histogram = HistogramWidget()
         hist_layout.addWidget(self.histogram)
+        self.histogram.clipToggled.connect(lambda *_: self._update_clip_overlay())
+        # R G B del pixel bajo el raton, en %, como Lightroom
+        self.rgb_readout = QLabel(" ")
+        self.rgb_readout.setAlignment(Qt.AlignCenter)
+        self.rgb_readout.setStyleSheet("color: #b0b0b0; font-size: 11px;")
+        hist_layout.addWidget(self.rgb_readout)
+        self.scope_toggle = QPushButton(icon("mdi6.palette"), "Vectorscopio")
+        self.scope_toggle.setCheckable(True)
+        self.scope_toggle.setChecked(True)
+        self.scope_toggle.setToolTip("Muestra u oculta la rueda de color")
+        hist_layout.addWidget(self.scope_toggle)
+        self.vectorscope = VectorscopeWidget()
+        hist_layout.addWidget(self.vectorscope)
+        self.scope_toggle.toggled.connect(self._toggle_scope)
+        self._hist_arr = None     # la foto revelada que se esta viendo
         right_layout.addWidget(hist_box)
 
         # --- curva de tonos ---
@@ -2269,7 +2524,9 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(detail_box)
         right_layout.addWidget(face_box)
         right_layout.addWidget(effects_box)
-        right_layout.addWidget(lens_box)
+        # la Lente va en la pestaña Recorte, con el resto de la geometria
+        # (distorsion y vineteado cambian la forma y el encuadre)
+        self.lens_box = lens_box
         right_layout.addWidget(cal_box)
         right_layout.addStretch()
         # arrastrar sobre el histograma mueve Negros/Sombras/Exposicion/
@@ -2308,6 +2565,13 @@ class MainWindow(QMainWindow):
         self.preset_toggle.setToolTip("Abre o cierra el panel de preajustes (P)")
         self.preset_toggle.toggled.connect(self._toggle_preset_drawer)
         tab_row.addWidget(self.preset_toggle)
+        # J: enciende/apaga los dos avisos de recorte a la vez (Lightroom)
+        sc_j = QShortcut(QKeySequence("J"), self)
+        def _toggle_clip():
+            nuevo = not any(self.histogram.clip_on.values())
+            for lado in ("low", "high"):
+                self.histogram.set_clip(lado, nuevo)
+        sc_j.activated.connect(_toggle_clip)
         sc = QShortcut(QKeySequence("P"), self)
         sc.activated.connect(self.preset_toggle.toggle)
 
@@ -2316,6 +2580,9 @@ class MainWindow(QMainWindow):
         self.panel_stack.addWidget(self._build_crop_panel())
         self.panel_stack.addWidget(self._build_mask_panel())
         self.preview.maskDrawn.connect(self.on_mask_drawn)
+        self.preview.levelDrawn.connect(self._on_level_drawn)
+        self.preview.hoverPoint.connect(self._on_photo_hover)
+        self.preview.hoverLeft.connect(self._on_photo_leave)
         self.preview.maskDragging.connect(self.on_mask_dragging)
         self.preview.maskEdited.connect(self.on_mask_edited)
         # el velo rojo se recalcula con un pequeno retraso durante arrastres
@@ -2411,6 +2678,19 @@ class MainWindow(QMainWindow):
         self._add_slider_rows(grid, CROP_SLIDERS, 0)
         v.addLayout(grid)
 
+        sl = self.sliders["straighten"]
+        sl.sliderPressed.connect(self._straighten_pressed)
+        sl.sliderReleased.connect(self._straighten_released)
+        self.level_btn = QPushButton(icon("mdi6.ruler"), "Nivelar con una línea")
+        self.level_btn.setCheckable(True)
+        self.level_btn.setToolTip(
+            "Actívalo y arrastra sobre la foto a lo largo de algo que debería\n"
+            "estar recto: el horizonte, el mar, una pared, un poste o el\n"
+            "borde de un edificio. La foto se endereza siguiendo esa línea\n"
+            "(si la trazas de pie, la pone vertical).")
+        self.level_btn.toggled.connect(self._toggle_level)
+        v.addWidget(self.level_btn)
+
         btn_row = QHBoxLayout()
         for ic, tip, fn in (
                 ("mdi6.rotate-left", "Girar 90° a la izquierda",
@@ -2439,6 +2719,7 @@ class MainWindow(QMainWindow):
         v.addWidget(hint)
 
         layout.addWidget(box)
+        layout.addWidget(self.lens_box)
         layout.addStretch()
 
         scroll = QScrollArea()
@@ -2459,7 +2740,9 @@ class MainWindow(QMainWindow):
         new_label.setStyleSheet("color: #8a8a8a; font-size: 11px; font-weight: bold;")
         v.addWidget(new_label)
 
-        row1 = QHBoxLayout()
+        # botones en dos columnas: los cuatro en fila no cabian en el panel
+        # y lo ensanchaban, cortando por la derecha todo lo de debajo
+        row1 = QGridLayout()
         b_lin = QPushButton(icon("mdi6.gradient-horizontal"), "Lineal")
         b_lin.setToolTip("Degradado lineal: arrastra sobre la foto desde donde\n"
                          "empieza el efecto hacia donde termina")
@@ -2478,13 +2761,13 @@ class MainWindow(QMainWindow):
         self.mask_brush_btn.setCheckable(True)
         self.mask_brush_btn.setToolTip("Pinta a mano la zona a ajustar")
         self.mask_brush_btn.toggled.connect(self.toggle_mask_brush)
-        row1.addWidget(b_lin)
-        row1.addWidget(b_poly)
-        row1.addWidget(b_rad)
-        row1.addWidget(self.mask_brush_btn)
+        row1.addWidget(b_lin, 0, 0)
+        row1.addWidget(b_poly, 0, 1)
+        row1.addWidget(b_rad, 1, 0)
+        row1.addWidget(self.mask_brush_btn, 1, 1)
         v.addLayout(row1)
 
-        row2 = QHBoxLayout()
+        row2 = QGridLayout()
         b_subj = QPushButton(icon("mdi6.account-outline"), "Sujeto (IA)")
         b_subj.setToolTip("La IA detecta a las personas u objeto principal")
         b_subj.clicked.connect(lambda: self.add_ai_mask("subject"))
@@ -2503,10 +2786,10 @@ class MainWindow(QMainWindow):
         b_sky.setToolTip("La IA encuentra el cielo, también entre ramas,\n"
                          "cables y el borde de los tejados")
         b_sky.clicked.connect(self.add_sky_mask)
-        row2.addWidget(b_subj)
-        row2.addWidget(b_back)
-        row2.addWidget(b_sky)
-        row2.addWidget(b_face)
+        row2.addWidget(b_subj, 0, 0)
+        row2.addWidget(b_back, 0, 1)
+        row2.addWidget(b_sky, 1, 0)
+        row2.addWidget(b_face, 1, 1)
         v.addLayout(row2)
 
         row3 = QHBoxLayout()
@@ -2524,6 +2807,19 @@ class MainWindow(QMainWindow):
         row3.addWidget(b_col)
         row3.addWidget(b_lum)
         v.addLayout(row3)
+        b_dep = QPushButton(icon("mdi6.image-filter-hdr"), "Rango de profundidad (IA)")
+        b_dep.setToolTip(
+            "Elige por DISTANCIA: la IA calcula qué está cerca y qué lejos.\n"
+            "Haz clic en la foto sobre lo que quieras (el primer plano, la\n"
+            "casa, el monte del fondo) y se marca todo lo que esté a esa\n"
+            "distancia. Ideal para dar niebla al fondo o luz al primer plano.")
+        b_dep.clicked.connect(self.add_depth_mask)
+        v.addWidget(b_dep)
+        # un boton normal crea una mascara NUEVA aunque quedara una
+        # interseccion a medias (pressed llega antes que clicked)
+        for b in (b_lin, b_rad, b_poly, self.mask_brush_btn, b_subj, b_back,
+                  b_face, b_sky, b_col, b_lum, b_dep):
+            b.pressed.connect(self._cancel_intersect)
 
         size_row = QHBoxLayout()
         size_label = QLabel("Tamaño del pincel")
@@ -2575,8 +2871,12 @@ class MainWindow(QMainWindow):
             v.addLayout(fila)
 
         self.mask_list = QListWidget()
-        self.mask_list.setMaximumHeight(110)
+        self.mask_list.setMaximumHeight(150)
         self.mask_list.currentRowChanged.connect(self.on_mask_selected)
+        self.mask_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.mask_list.customContextMenuRequested.connect(self._mask_context_menu)
+        self.mask_list.setToolTip("Clic derecho: invertir, duplicar, eliminar\n"
+                                  "o intersectar con otra máscara")
         v.addWidget(self.mask_list)
 
         # controles de las mascaras de rango (solo se ven con una elegida)
@@ -2631,6 +2931,40 @@ class MainWindow(QMainWindow):
             self.range_sliders[key] = (fila, slider, numero)
         self.range_box.setVisible(False)
         v.addWidget(self.range_box)
+
+        # controles del Rango de profundidad (solo con una elegida)
+        self.depth_box = QWidget()
+        dv = QVBoxLayout(self.depth_box)
+        dv.setContentsMargins(0, 0, 0, 0)
+        dfila = QHBoxLayout()
+        dfila.addWidget(QLabel("Rango de profundidad"), 1)
+        self.depth_pick_btn = QPushButton(icon("mdi6.eyedropper-variant"),
+                                          "Elegir")
+        self.depth_pick_btn.setCheckable(True)
+        self.depth_pick_btn.setToolTip(
+            "Haz clic en la foto sobre lo que quieras: la máscara toma\n"
+            "todo lo que esté a esa misma distancia.")
+        self.depth_pick_btn.toggled.connect(self.toggle_depth_pick)
+        dfila.addWidget(self.depth_pick_btn)
+        dv.addLayout(dfila)
+        self.depth_range = DepthRangeWidget()
+        self.depth_range.rangeChanged.connect(self.on_depth_range)
+        self.depth_range.rangeFinished.connect(self.on_depth_range)
+        dv.addWidget(self.depth_range)
+        self.depth_show_map = QCheckBox("Mostrar mapa de profundidad")
+        self.depth_show_map.setToolTip(
+            "Enseña sobre la foto la distancia que ve la IA:\n"
+            "oscuro = cerca, claro = lejos")
+        self.depth_show_map.toggled.connect(lambda _on: self._update_mask_overlay())
+        dv.addWidget(self.depth_show_map)
+        pista = QLabel("Clic en la foto con el cuentagotas para probar otra "
+                       "distancia. Para quitar zonas, usa Refinar a mano → "
+                       "Restar.")
+        pista.setWordWrap(True)
+        pista.setStyleSheet("color: #8a8a8a;")
+        dv.addWidget(pista)
+        self.depth_box.setVisible(False)
+        v.addWidget(self.depth_box)
 
         refine_row = QHBoxLayout()
         refine_label = QLabel("Refinar a mano")
@@ -3049,10 +3383,26 @@ class MainWindow(QMainWindow):
         for w in self._brush_widgets:
             w.setVisible(False)
 
-        undo = QAction("Deshacer borrado", self)
+        # Ctrl+Z / Ctrl+Y: deshacer y rehacer CUALQUIER ajuste (antes solo
+        # deshacia el pincel corrector). Con el corrector activo, Ctrl+Z
+        # sigue quitando su ultimo borrado
+        undo = QAction("Deshacer", self)
         undo.setShortcut(QKeySequence.Undo)
-        undo.triggered.connect(self.undo_heal)
+        undo.triggered.connect(self.undo_any)
         self.addAction(undo)
+        redo = QAction("Rehacer", self)
+        redo.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
+        redo.triggered.connect(self.redo_any)
+        self.addAction(redo)
+        self._hist = {}            # ruta -> {"undo": [...], "redo": [...]}
+        self._hist_last = None     # estado ya apuntado de la foto activa
+        self._hist_restoring = False
+        self._hist_timer = QTimer(self)
+        self._hist_timer.setSingleShot(True)
+        # un arrastre de deslizador es UN paso, no cien: se apunta cuando
+        # llevas un momento sin tocar nada
+        self._hist_timer.setInterval(350)
+        self._hist_timer.timeout.connect(self._commit_history)
 
         tb.addSeparator()
 
@@ -3094,6 +3444,16 @@ class MainWindow(QMainWindow):
         # para reabrirla sola la proxima vez que arranques
         ajustes.guardar_carpeta(self.folder)
         self.store = EditStore(self.folder)
+        self._hist = {}
+        self._hist_last = None
+        _set_original = self.store.set
+
+        def _set_y_apuntar(photo_path, edits):
+            _set_original(photo_path, edits)
+            if (not self._hist_restoring and self.current_path
+                    and str(photo_path) == str(self.current_path)):
+                self._hist_timer.start()
+        self.store.set = _set_y_apuntar
         self.current_path = None
         self.base_cache.clear()
         self.render_cache.clear()
@@ -3120,7 +3480,10 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle(f"{APP_NAME} — {self.folder.name} ({len(files)} fotos)")
         self.statusBar().showMessage(f"{len(files)} fotos encontradas")
-        self.pool.start(ThumbJob(files, self.signals, self.thumb_cancel))
+        editadas = {str(p): self.store.get(p) for p in files
+                    if self.store.get(p)}
+        self.pool.start(ThumbJob(files, self.signals, self.thumb_cancel,
+                                 editadas))
         self.film.setCurrentRow(0)
 
     def delete_photos(self):
@@ -3206,7 +3569,7 @@ class MainWindow(QMainWindow):
                 return item
         return None
 
-    def _update_film_icon(self, path, image=None, rendered=False):
+    def _update_film_icon(self, path, image=None, rendered=False, save=True):
         """Actualiza la miniatura de la tira; si la foto tiene edicion
         guardada le pone la insignia del lapiz (como Lightroom).
 
@@ -3224,6 +3587,16 @@ class MainWindow(QMainWindow):
                 150, 150, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             if rendered:
                 self.edited_thumbs[path] = pm
+                edits = self.store.get(path) if self.store else None
+                if save and edits:
+                    # al disco, para verla al reabrir la carpeta
+                    try:
+                        small = image.scaled(320, 320, Qt.KeepAspectRatio,
+                                             Qt.SmoothTransformation)
+                        diskcache.save_edited_thumb(path, edits,
+                                                    _jpeg_bytes(small))
+                    except Exception:
+                        pass
             else:
                 self.thumb_pixmaps[path] = pm
         editada = bool(self.store and self.store.get(path))
@@ -3256,6 +3629,9 @@ class MainWindow(QMainWindow):
             self.mask_save_timer.stop()
             self._save_masks()
         path = item.data(Qt.UserRole)
+        if self._hist_timer.isActive():   # lo ultimo de la foto anterior
+            self._hist_timer.stop()
+            self._commit_history()
         self.current_path = path
         self._preview_edits = None   # la vista previa de un preajuste era de la otra
         self.ai_paused = False   # foto nueva, la pausa del Detener no aplica
@@ -3277,6 +3653,7 @@ class MainWindow(QMainWindow):
                             if k[0] == path}
         self.fit_next = True
         self.current_edits = engine.full_edits(self.store.get(path))
+        self._hist_last = self._hist_snap()
         self._sync_sliders()
         self.statusBar().showMessage(Path(path).name)
 
@@ -3846,7 +4223,7 @@ class MainWindow(QMainWindow):
         if self.mask_refine_sign:
             strokes = [[r, pts, self.mask_refine_sign, *self._brush_feel()]
                        for r, pts in self.preview.take_strokes()]
-            m = self._current_mask()
+            m = self._mask_owner()
             if m is None:
                 self.statusBar().showMessage(
                     "Crea o selecciona primero una máscara")
@@ -3861,7 +4238,8 @@ class MainWindow(QMainWindow):
             strokes = [[r, pts, sign, *self._brush_feel()]
                        for r, pts in self.preview.take_strokes()]
             m = self._current_mask()
-            if m is None or m.get("type") != "brush":
+            if (m is None or m.get("type") != "brush"
+                    or self._intersect_target is not None):
                 self._create_mask({"type": "brush", "strokes": []})
                 m = self._current_mask()
             m["strokes"] = list(m.get("strokes") or []) + strokes
@@ -3907,6 +4285,82 @@ class MainWindow(QMainWindow):
         self.pool.start(HealJob(path, self.base_cache[path], strokes, self))
         self._update_busy()
 
+    # ---------- deshacer / rehacer ----------
+    # Lo que se apunta son los AJUSTES de la foto (deslizadores, curvas,
+    # mascaras, recorte, perfil...). Los borrados del corrector y del borrado
+    # generativo cambian la propia foto y tienen su deshacer aparte.
+    _HIST_FUERA = ("heal_strokes", "erase_ops")
+
+    def _hist_snap(self):
+        return copy.deepcopy({k: v for k, v in self.current_edits.items()
+                              if k not in self._HIST_FUERA})
+
+    def _commit_history(self):
+        path = self.current_path
+        if not path or self._hist_last is None:
+            return
+        snap = self._hist_snap()
+        if snap == self._hist_last:
+            return
+        h = self._hist.setdefault(path, {"undo": [], "redo": []})
+        h["undo"].append(self._hist_last)
+        del h["undo"][:-100]          # los ultimos 100 pasos
+        h["redo"].clear()
+        self._hist_last = snap
+
+    def _hist_restore(self, snap):
+        path = self.current_path
+        geo = ("crop", "straighten", "rot90", "flip_h", "flip_v")
+        cambia_geo = any(snap.get(k) != self.current_edits.get(k) for k in geo)
+        nuevo = copy.deepcopy(snap)
+        for k in self._HIST_FUERA:
+            if k in self.current_edits:
+                nuevo[k] = self.current_edits[k]
+        self.current_edits = engine.full_edits(nuevo)
+        self._hist_last = self._hist_snap()
+        self._hist_restoring = True
+        try:
+            self.store.set(path, self.current_edits)
+        finally:
+            self._hist_restoring = False
+        self._sync_sliders()
+        self._refresh_mask_list()
+        self._update_mask_overlay()
+        if self.crop_mode:
+            self.preview.set_crop_rect(self.current_edits.get("crop") or None)
+        if cambia_geo:
+            self.fit_next = True
+        self._update_film_icon(path)
+        self.request_render()
+
+    def undo_any(self):
+        if self.a_brush.isChecked():
+            self.undo_heal()
+            return
+        if self._hist_timer.isActive():   # el ultimo cambio aun sin apuntar
+            self._hist_timer.stop()
+            self._commit_history()
+        h = self._hist.get(self.current_path)
+        if not h or not h["undo"]:
+            self.statusBar().showMessage("Nada que deshacer")
+            return
+        h["redo"].append(self._hist_snap())
+        self._hist_restore(h["undo"].pop())
+        self.statusBar().showMessage(
+            f"Deshecho · quedan {len(h['undo'])} pasos (Ctrl+Y rehace)")
+
+    def redo_any(self):
+        if self._hist_timer.isActive():
+            self._hist_timer.stop()
+            self._commit_history()
+        h = self._hist.get(self.current_path)
+        if not h or not h["redo"]:
+            self.statusBar().showMessage("Nada que rehacer")
+            return
+        h["undo"].append(self._hist_snap())
+        self._hist_restore(h["redo"].pop())
+        self.statusBar().showMessage("Rehecho")
+
     def undo_heal(self):
         path = self.current_path
         stack = self.heal_undo.get(path)
@@ -3946,7 +4400,7 @@ class MainWindow(QMainWindow):
                 "soltando la tarjeta gráfica")
             return
         path = self.current_path
-        m = self._current_mask()
+        m = self._mask_owner()
         if m is None:
             self.statusBar().showMessage(
                 "Selecciona la máscara que cubre lo que quieres borrar")
@@ -4129,6 +4583,7 @@ class MainWindow(QMainWindow):
         if self.ai_paused:
             return   # acabas de pulsar Detener: no volver a arrancarla sola
         masks = self.current_edits.get("masks") or []
+        tipos = set().union(*(engine.mask_kinds(m) for m in masks))
         adj = [m.get("adjust") or {} for m in masks]
         need_den = any(a.get("ai_denoise") for a in adj)
         need_fac = any(a.get("ai_face") for a in adj)
@@ -4149,19 +4604,25 @@ class MainWindow(QMainWindow):
             self.run_ai_faces(path=path)
         # mapas de las mascaras IA guardadas (sujeto/fondo y retrato)
         cache = self.mask_ai_cache.get(path) or {}
-        if (any(m.get("type") in ("subject", "background") for m in masks)
+        if (tipos & {"subject", "background"}
                 and cache.get("subject") is None
                 and path not in self.mask_ai_running
                 and masks_ai.model_available()):
             self.mask_ai_running.add(path)
             self.pool.start(MaskAIJob(path, self.base_cache[path], self))
-        if (any(m.get("type") == "sky" for m in masks)
+        if ("sky" in tipos
                 and cache.get("sky") is None
                 and (path, "sky") not in self.mask_ai_running
                 and masks_ai.sky_available()):
             self.mask_ai_running.add((path, "sky"))
             self.pool.start(MaskAIJob(path, self.base_cache[path], self, "sky"))
-        if (any(m.get("type") == "face_part" for m in masks)
+        if ("depth" in tipos
+                and cache.get("depth") is None
+                and (path, "depth") not in self.mask_ai_running
+                and masks_ai.depth_available()):
+            self.mask_ai_running.add((path, "depth"))
+            self.pool.start(MaskAIJob(path, self.base_cache[path], self, "depth"))
+        if ("face_part" in tipos
                 and cache.get("face_labels") is None
                 and path not in self.face_parse_running
                 and face_parse.model_available()):
@@ -4245,6 +4706,68 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"IA: listo ({device})")
             self.request_render()
 
+    # ---- histograma / vectorscopio ----
+
+    def _toggle_scope(self, on):
+        self.vectorscope.setVisible(on)
+        if on and self._hist_arr is not None:
+            self.vectorscope.set_image(self._hist_arr)
+
+    def _pixel_at(self, fx, fy):
+        arr = self._hist_arr
+        if arr is None:
+            return None
+        h, w = arr.shape[:2]
+        x = min(max(int(fx * w), 0), w - 1)
+        y = min(max(int(fy * h), 0), h - 1)
+        v = arr[y, x, :3].astype(np.float32)
+        return v / 255.0 if arr.dtype == np.uint8 else v
+
+    def _on_photo_hover(self, fx, fy):
+        rgb = self._pixel_at(fx, fy)
+        if rgb is None:
+            return
+        r, g, b = (f"{v * 100:.1f}".replace(".", ",") for v in rgb)
+        self.rgb_readout.setText(f"R  {r}    G  {g}    B  {b}  %")
+        self.histogram.set_marker(rgb)
+        if self.vectorscope.isVisible():
+            self.vectorscope.set_hover(rgb)
+
+    def _on_photo_leave(self):
+        self.rgb_readout.setText(" ")
+        self.histogram.set_marker(None)
+        self.vectorscope.set_hover(None)
+
+    def _update_clip_overlay(self):
+        """Marca en la foto lo recortado: azul lo que se va a negro puro,
+        rojo lo quemado (algun canal al tope), como la J de Lightroom."""
+        arr = self._hist_arr
+        on = self.histogram.clip_on
+        if arr is None or not (on["low"] or on["high"]):
+            self.preview.set_clip_overlay(None)
+            return
+        a = arr[..., :3]
+        if a.dtype != np.uint8:
+            a = (np.clip(a, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+        h, w = a.shape[:2]
+        bgra = np.zeros((h, w, 4), np.uint8)
+        # fuerte: los TRES canales perdidos (negro o blanco sin detalle).
+        # Suave: solo algun canal; en un rojo intenso el azul a 0 no es
+        # una sombra perdida, y pintarlo entero confundia
+        if on["low"]:
+            bgra[a.min(-1) == 0] = (255, 90, 30, 70)
+            bgra[a.max(-1) == 0] = (255, 90, 30, 255)
+        if on["high"]:
+            bgra[a.max(-1) == 255] = (40, 40, 255, 70)
+            bgra[a.min(-1) == 255] = (40, 40, 255, 255)
+        # QImage con alfa sin premultiplicar
+        self._clip_buf = np.ascontiguousarray(bgra)
+        self._clip_buf = np.ascontiguousarray(bgra)
+        img = QImage(self._clip_buf.data, w, h, w * 4,
+                     QImage.Format_ARGB32).copy()
+        pw = self.preview._item.pixmap().width()
+        self.preview.set_clip_overlay(img, pw / w if w else 1.0)
+
     def on_preview_ready(self, path, gen, image, arr=None):
         if gen == self.gen and path == self.current_path:
             # Mismo `gen` = nada ha cambiado desde que se pidio, asi que este
@@ -4258,6 +4781,10 @@ class MainWindow(QMainWindow):
             self._touch_detail()
             if arr is not None:
                 self.histogram.set_image(arr)
+                self._hist_arr = arr
+                if self.vectorscope.isVisible():
+                    self.vectorscope.set_image(arr)
+                self._update_clip_overlay()
                 self._sync_curve_hist()
             if self.crop_mode:
                 self.preview.set_crop_rect(self.current_edits.get("crop") or None)
@@ -4350,6 +4877,21 @@ class MainWindow(QMainWindow):
         if key in ("temperature", "tint") and getattr(self, "_wb_color", None):
             self._on_wb_slider(key, value)
             return
+        if key == "straighten":
+            real = _straighten_from_pos(value)
+            self.current_edits[key] = real
+            val_label.setText(_straighten_text(real))
+            slider = self.sliders.get("straighten")
+            if slider is not None and slider.isSliderDown():
+                # arrastrando: solo se gira lo que ya se ve; se revela al soltar
+                a0 = getattr(self, "_straighten_drag0", 0.0)
+                self.preview.set_live_rotation(-(real - a0))
+                return
+            if self.current_path:
+                self.store.set(self.current_path, self.current_edits)
+            self.fit_next = True      # cambia el encuadre: la foto entera a la vista
+            self._throttle_render()
+            return
         real = value / scale
         self.current_edits[key] = real
         val_label.setText(f"{real:.2f}".rstrip("0").rstrip(".") if scale != 1.0 else str(int(real)))
@@ -4428,8 +4970,14 @@ class MainWindow(QMainWindow):
         # "50000K" no cabe en los 42 px del resto; mas ancho saca una barra
         # de desplazamiento horizontal en el panel
         self.value_labels["temperature"].setFixedWidth(48 if c else 42)
+        # Cambiar el rango RECORTA el valor y Qt lo avisa como si lo hubieras
+        # movido tu: al pasar de un RAW (Temperatura en la posicion ~400 de la
+        # escala Kelvin) a un JPG (-100..100) quedaba en +100 y se GUARDABA en
+        # el JPG. Por eso los rangos se cambian sin avisar a nadie.
+        ts.blockSignals(True); ns.blockSignals(True)
         if c is None:
             ts.setRange(-100, 100); ns.setRange(-100, 100)
+            ts.blockSignals(False); ns.blockSignals(False)
             ts.default_value = ns.default_value = 0
             ts.setToolTip(""); ns.setToolTip("")
             return
@@ -4443,6 +4991,7 @@ class MainWindow(QMainWindow):
             e["temperature"] = e["tint"] = 0.0
             self.store.set(path, e)
         ts.setRange(0, 1000); ns.setRange(-150, 150)
+        ts.blockSignals(False); ns.blockSignals(False)
         ts.default_value = self._kelvin_to_pos(c.as_shot[0])
         ns.default_value = c.as_shot[1]
         disparo = f"Al disparar: {c.as_shot[0]} K, matiz {c.as_shot[1]:+d}\n" \
@@ -4463,6 +5012,13 @@ class MainWindow(QMainWindow):
                 continue
             scale = item[4]
             slider = self.sliders[key]
+            if key == "straighten":
+                v = float(self.current_edits.get(key, 0.0) or 0.0)
+                slider.blockSignals(True)
+                slider.setValue(_straighten_to_pos(v))
+                slider.blockSignals(False)
+                self.value_labels[key].setText(_straighten_text(v))
+                continue
             slider.blockSignals(True)
             slider.setValue(int(round(self.current_edits.get(key, 0.0) * scale)))
             slider.blockSignals(False)
@@ -4536,7 +5092,7 @@ class MainWindow(QMainWindow):
         de la vista: al encender uno se apagan los otros, y el modo solo se
         suelta cuando no queda ninguno."""
         botones = (self.pick_btn, self.curve_target_btn, self.mix_target_btn,
-                   self.range_pick_btn)
+                   self.range_pick_btn, self.depth_pick_btn)
         if on:
             if self.a_brush.isChecked():
                 self.a_brush.setChecked(False)
@@ -4631,6 +5187,39 @@ class MainWindow(QMainWindow):
                          else [x0, 1 - y1, x1, 1 - y0])
         self._after_geometry_change()
 
+    def _straighten_pressed(self):
+        self._straighten_drag0 = float(
+            self.current_edits.get("straighten", 0.0) or 0.0)
+
+    def _straighten_released(self):
+        if self.current_path:
+            self.store.set(self.current_path, self.current_edits)
+        self.fit_next = True
+        self.request_render()
+
+    def _toggle_level(self, on):
+        self.preview.set_level_mode(on)
+        if on:
+            self.statusBar().showMessage(
+                "Arrastra sobre la foto a lo largo de algo que debería estar recto")
+        elif self.crop_mode:
+            self.preview.set_crop_mode(True)   # vuelve al marco de recorte
+
+    def _on_level_drawn(self, x1, y1, x2, y2):
+        self.level_btn.setChecked(False)
+        delta = level_correction(x1, y1, x2, y2)
+        if delta is None:
+            return
+        actual = float(self.current_edits.get("straighten", 0.0) or 0.0)
+        nuevo = max(-STRAIGHTEN_MAX, min(STRAIGHTEN_MAX, actual + delta))
+        self.current_edits["straighten"] = round(nuevo, 2)
+        self._sync_sliders()
+        self.statusBar().showMessage(f"Enderezado a {_straighten_text(nuevo)}")
+        if self.current_path:
+            self.store.set(self.current_path, self.current_edits)
+        self.fit_next = True
+        self.request_render()
+
     def reset_crop(self):
         for key, value in (("crop", []), ("straighten", 0.0),
                            ("rot90", 0), ("flip_h", 0), ("flip_v", 0)):
@@ -4650,34 +5239,75 @@ class MainWindow(QMainWindow):
     def _masks(self):
         return self.current_edits.setdefault("masks", [])
 
+    def _mask_row(self):
+        """(mascara, componente) de la fila elegida. Componente None = la
+        mascara en si; un numero = uno de sus componentes de interseccion."""
+        fila = self.mask_list.currentRow()
+        filas = getattr(self, "_mask_rows", None) or []
+        return filas[fila] if 0 <= fila < len(filas) else (None, None)
+
     def _current_mask(self):
+        """Lo que se edita: la mascara o el componente elegido en la lista
+        (sus tiradores, su rango, su cuentagotas)."""
+        i, j = self._mask_row()
         masks = self._masks()
-        i = self.mask_list.currentRow()
-        return masks[i] if 0 <= i < len(masks) else None
+        if i is None or not 0 <= i < len(masks):
+            return None
+        if j is None:
+            return masks[i]
+        subs = masks[i].get("intersect") or []
+        return subs[j] if 0 <= j < len(subs) else None
+
+    def _mask_owner(self):
+        """La mascara entera de la fila elegida: dueña de los ajustes
+        (exposicion, curva...) y del refinado a mano."""
+        i, _j = self._mask_row()
+        masks = self._masks()
+        return masks[i] if i is not None and 0 <= i < len(masks) else None
+
+    @staticmethod
+    def _mask_name(m):
+        if m.get("type") == "face_part":
+            return FACE_PART_LABELS.get(m.get("part"), "Retrato")
+        return MASK_TYPE_NAMES.get(m.get("type"), "Máscara")
 
     def _save_masks(self):
         if self.current_path:
             self.store.set(self.current_path, self.current_edits)
 
-    def _refresh_mask_list(self, select=None):
+    def _refresh_mask_list(self, select=None, sub=None):
+        """`select` = numero de mascara (None = la ultima); `sub` = uno de
+        sus componentes de interseccion."""
         self.mask_list.blockSignals(True)
         self.mask_list.clear()
-        for i, m in enumerate(self._masks()):
-            if m.get("type") == "face_part":
-                name = FACE_PART_LABELS.get(m.get("part"), "Retrato")
-            else:
-                name = MASK_TYPE_NAMES.get(m.get("type"), "Máscara")
-            self.mask_list.addItem(f"{i + 1}. {name}")
-        count = self.mask_list.count()
-        if count:
-            row = count - 1 if select is None else min(max(select, 0), count - 1)
-            self.mask_list.setCurrentRow(row)
+        self._mask_rows = []
+        masks = self._masks()
+        if masks:
+            select = (len(masks) - 1 if select is None
+                      else min(max(select, 0), len(masks) - 1))
+        fila = None
+        for i, m in enumerate(masks):
+            if i == select and sub is None:
+                fila = len(self._mask_rows)
+            self.mask_list.addItem(f"{i + 1}. {self._mask_name(m)}")
+            self._mask_rows.append((i, None))
+            for j, c in enumerate(m.get("intersect") or []):
+                if i == select and j == sub:
+                    fila = len(self._mask_rows)
+                item = QListWidgetItem(f"      ∩  {self._mask_name(c)}")
+                item.setForeground(QColor(150, 190, 235))
+                item.setToolTip("Componente de intersección: la máscara solo\n"
+                                "deja lo que también está aquí")
+                self.mask_list.addItem(item)
+                self._mask_rows.append((i, j))
+        if fila is not None:
+            self.mask_list.setCurrentRow(fila)
         self.mask_list.blockSignals(False)
         self._sync_mask_controls()
 
     def _sync_mask_controls(self):
         m = self._current_mask()
-        adjust = (m or {}).get("adjust") or {}
+        adjust = (self._mask_owner() or {}).get("adjust") or {}
         for key, _label, _lo, _hi, scale in MASK_SLIDERS:
             slider = self.mask_sliders[key]
             slider.blockSignals(True)
@@ -4706,11 +5336,12 @@ class MainWindow(QMainWindow):
         self.mask_curve.setEnabled(m is not None)
 
     def on_mask_selected(self, _row):
+        self._intersect_target = None
         self._sync_mask_controls()
         self._update_mask_overlay()
 
     def on_mask_slider(self, key, value, scale, val_label):
-        m = self._current_mask()
+        m = self._mask_owner()
         if m is None:
             self.statusBar().showMessage("Crea primero una máscara")
             return
@@ -4756,7 +5387,7 @@ class MainWindow(QMainWindow):
         """La curva de la mascara seleccionada. Se guarda dentro de `adjust`,
         con los demas ajustes locales, para que viaje con ella al copiar y
         pegar la edicion."""
-        m = self._current_mask()
+        m = self._mask_owner()
         if m is None:
             return
         m.setdefault("adjust", {})[engine.MASK_CURVE_KEY] = points
@@ -4764,7 +5395,7 @@ class MainWindow(QMainWindow):
         self._throttle_render()
 
     def reset_mask_curve(self):
-        m = self._current_mask()
+        m = self._mask_owner()
         if m is None:
             return
         m.setdefault("adjust", {})[engine.MASK_CURVE_KEY] =             [list(p) for p in engine.DEFAULT_CURVE]
@@ -4782,14 +5413,109 @@ class MainWindow(QMainWindow):
         self.request_render()
 
     def delete_mask(self):
-        i = self.mask_list.currentRow()
+        i, j = self._mask_row()
         masks = self._masks()
-        if 0 <= i < len(masks):
+        if i is None or not 0 <= i < len(masks):
+            return
+        if j is not None:
+            subs = masks[i].get("intersect") or []
+            if 0 <= j < len(subs):
+                subs.pop(j)
+            if not subs:
+                masks[i].pop("intersect", None)
+            self._save_masks()
+            self._refresh_mask_list(select=i)
+        else:
             masks.pop(i)
             self._save_masks()
             self._refresh_mask_list(select=i - 1)
-            self._update_mask_overlay()
-            self.request_render()
+        self._update_mask_overlay()
+        self.request_render()
+
+    def duplicate_mask(self, invertir=False):
+        m = self._mask_owner()
+        if m is None:
+            return
+        i, _j = self._mask_row()
+        copia = copy.deepcopy(m)
+        if invertir:
+            copia["invert"] = 0 if copia.get("invert") else 1
+        self._masks().insert(i + 1, copia)
+        self._save_masks()
+        self._refresh_mask_list(select=i + 1)
+        self._update_mask_overlay()
+        self.request_render()
+
+    def _cancel_intersect(self):
+        self._intersect_target = None
+
+    def _intersect_with(self, i, que):
+        """Menu «Intersectar máscara con»: la siguiente mascara que se cree
+        (con su flujo de siempre: dibujar, cuentagotas, esperar a la IA) no
+        es nueva, se anade como componente de la mascara `i`."""
+        self._intersect_target = i
+        if que in ("linear", "radial", "poly"):
+            self.start_mask_draw(que)
+        elif que == "brush":
+            self.mask_brush_btn.setChecked(True)
+        elif que in ("subject", "background"):
+            self.add_ai_mask(que)
+        elif que == "sky":
+            self.add_sky_mask()
+        elif que == "depth":
+            self.add_depth_mask()
+        elif que in ("color_range", "lum_range"):
+            self.add_range_mask(que)
+        elif que.startswith("face:"):
+            self.add_face_mask(que[5:])
+
+    def _mask_context_menu(self, pos):
+        fila = self.mask_list.indexAt(pos).row()
+        if fila < 0:
+            return
+        self.mask_list.setCurrentRow(fila)
+        i, j = self._mask_row()
+        comp = self._current_mask()
+        if comp is None:
+            return
+        nombre = self._mask_name(comp)
+        menu = QMenu(self)
+        menu.addAction(icon("mdi6.invert-colors"), f"Invertir «{nombre}»",
+                       lambda: self.mask_invert.setChecked(
+                           not self.mask_invert.isChecked()))
+        if j is None:
+            menu.addAction(icon("mdi6.content-copy"), "Duplicar",
+                           self.duplicate_mask)
+            menu.addAction("Duplicar e invertir",
+                           lambda: self.duplicate_mask(invertir=True))
+            menu.addSeparator()
+            sub = menu.addMenu(icon("mdi6.set-center"), "Intersectar máscara con")
+            for fila_menu in (
+                    ("Sujeto (IA)", "mdi6.account-outline", "subject"),
+                    ("Fondo (IA)", "mdi6.image-outline", "background"),
+                    ("Cielo (IA)", "mdi6.weather-partly-cloudy", "sky"),
+                    None,
+                    ("Pincel", "mdi6.brush", "brush"),
+                    ("Degradado lineal", "mdi6.gradient-horizontal", "linear"),
+                    ("Degradado radial", "mdi6.circle-outline", "radial"),
+                    ("Rectángulo", "mdi6.vector-square", "poly"),
+                    None,
+                    ("Rango de color", "mdi6.eyedropper-variant", "color_range"),
+                    ("Rango de luz", "mdi6.brightness-6", "lum_range"),
+                    ("Rango de profundidad (IA)", "mdi6.image-filter-hdr", "depth")):
+                if fila_menu is None:
+                    sub.addSeparator()
+                    continue
+                texto, ic, que = fila_menu
+                sub.addAction(icon(ic), texto,
+                              lambda q=que: self._intersect_with(i, q))
+            cara = sub.addMenu(icon("mdi6.face-recognition"), "Retrato (IA)")
+            for part, label in FACE_PART_NAMES:
+                cara.addAction(label, lambda p=part: self._intersect_with(i, "face:" + p))
+        menu.addSeparator()
+        menu.addAction(icon("mdi6.delete-outline"), f"Eliminar «{nombre}»",
+                       self.delete_mask)
+        menu.exec(self.mask_list.mapToGlobal(pos))
 
     def start_mask_draw(self, kind):
         if not self.current_path:
@@ -4855,6 +5581,30 @@ class MainWindow(QMainWindow):
         return fuente
 
     def on_point_picked(self, x, y):
+        if self.depth_pick_btn.isChecked():
+            m = self._current_mask()
+            if m is None or m.get("type") != "depth":
+                self.depth_pick_btn.setChecked(False)
+                return
+            prof = self._depth_view(400, 400)
+            if prof is None:
+                self.statusBar().showMessage("Profundidad: aún calculando…")
+                return
+            ph, pw = prof.shape[:2]
+            yy = min(max(int(y * ph), 0), ph - 1)
+            xx = min(max(int(x * pw), 0), pw - 1)
+            # mediana de un entorno pequeño: un pixel suelto puede ser borde
+            zona = prof[max(yy - 3, 0):yy + 4, max(xx - 3, 0):xx + 4]
+            v = float(np.median(zona))
+            m["range"] = engine.depth_range_at(v)
+            self.depth_range.set_range(m["range"])
+            self._save_masks()
+            self._update_mask_overlay()
+            self.request_render()
+            self.statusBar().showMessage(
+                f"Distancia elegida: {int(round(v * 100))} de 100 (0 = cerca). "
+                "Ajusta la caja y los triángulos para afinar")
+            return
         if not self.range_pick_btn.isChecked():
             return
         m = self._current_mask()
@@ -4894,6 +5644,14 @@ class MainWindow(QMainWindow):
 
     def _sync_range_controls(self, m):
         tipo = (m or {}).get("type")
+        es_prof = tipo == "depth"
+        self.depth_box.setVisible(es_prof)
+        if not es_prof and self.depth_pick_btn.isChecked():
+            self.depth_pick_btn.setChecked(False)
+        if es_prof:
+            self.depth_range.set_range(m.get("range")
+                                       or engine.DEPTH_DEFAULT_RANGE)
+            self.depth_range.set_depth(self._depth_view(300, 300))
         es = tipo in engine.RANGE_TYPES
         self.range_box.setVisible(es)
         if tipo != "color_range" and self.range_pick_btn.isChecked():
@@ -4926,6 +5684,20 @@ class MainWindow(QMainWindow):
 
     def _create_mask(self, mask):
         mask.setdefault("invert", 0)
+        destino, self._intersect_target = self._intersect_target, None
+        masks = self._masks()
+        if destino is not None and 0 <= destino < len(masks):
+            padre = masks[destino]
+            padre.setdefault("intersect", []).append(mask)
+            self._save_masks()
+            self._refresh_mask_list(select=destino,
+                                    sub=len(padre["intersect"]) - 1)
+            self._update_mask_overlay()
+            self.request_render()
+            self.statusBar().showMessage(
+                f"Intersección: «{self._mask_name(padre)}» ahora solo deja lo "
+                f"que también está en «{self._mask_name(mask)}»")
+            return
         mask.setdefault("adjust", {k: 0.0 for k in engine.MASK_ADJUST_KEYS})
         self._masks().append(mask)
         self._save_masks()
@@ -5063,6 +5835,65 @@ class MainWindow(QMainWindow):
         self.pool.start(MaskAIJob(path, self.base_cache[path], self, "sky"))
         self._update_busy()
 
+    def add_depth_mask(self):
+        self.ai_paused = False   # lo pides tu: se acabo la pausa
+        path = self.current_path
+        if not path or path not in self.base_cache:
+            return
+        self.mask_brush_btn.setChecked(False)
+        self._uncheck_refine()
+        self.preview.set_mask_draw_mode(None)
+        if not masks_ai.depth_available():
+            if QMessageBox.question(
+                    self, APP_NAME,
+                    "Hace falta descargar el modelo de profundidad (~100 MB) "
+                    "una sola vez.\n¿Descargar ahora?") != QMessageBox.Yes:
+                return
+            dl = QProgressDialog("Descargando modelo…", None, 0, 100, self)
+            dl.setWindowModality(Qt.WindowModal)
+            dl.setMinimumDuration(0)
+            try:
+                masks_ai.download_depth(
+                    lambda p: (dl.setValue(int(p * 100)),
+                               QApplication.processEvents()))
+            except Exception as exc:
+                dl.close()
+                QMessageBox.warning(self, APP_NAME, f"Falló la descarga: {exc}")
+                return
+            dl.close()
+        self._pending_ai_mask = "depth"
+        if (self.mask_ai_cache.get(path) or {}).get("depth") is not None:
+            self.on_mask_ai_ready(path)
+            return
+        if (path, "depth") in self.mask_ai_running:
+            return
+        self.mask_ai_running.add((path, "depth"))
+        self.pool.start(MaskAIJob(path, self.base_cache[path], self, "depth"))
+        self._update_busy()
+
+    def toggle_depth_pick(self, on):
+        self._picker_toggled(
+            self.depth_pick_btn, on,
+            "Haz clic en la foto sobre lo que quieras: se marca todo lo que "
+            "esté a esa distancia")
+
+    def _depth_view(self, h, w):
+        """Mapa de profundidad con el recorte y giro actuales, a h x w."""
+        cache = self.mask_ai_cache.get(self.current_path) or {}
+        prof = cache.get("depth")
+        if prof is None:
+            return None
+        return engine.transform_ai_map(prof, self.current_edits, h, w)
+
+    def on_depth_range(self, rango):
+        m = self._current_mask()
+        if m is None or m.get("type") != "depth":
+            return
+        m["range"] = [float(x) for x in rango]
+        self.mask_save_timer.start()
+        self._throttle_overlay()
+        self._throttle_render()
+
     def _store_mask_ai(self, path, key, result):
         """Guarda un mapa IA en la cache por foto sin pisar los demas
         (sujeto y retrato conviven en la misma entrada)."""
@@ -5100,8 +5931,12 @@ class MainWindow(QMainWindow):
             if labels.any():
                 self._create_mask({"type": "face_part", "part": part})
             else:
-                self.statusBar().showMessage(
-                    "No se encontró ninguna cara en la foto")
+                QMessageBox.information(
+                    self, APP_NAME,
+                    "No se encontró ninguna cara en esta foto.\n\n"
+                    "Pasa cuando la cara está muy tapada (una mano delante),\n"
+                    "muy de perfil o muy pequeña. Para la piel puedes usar el\n"
+                    "Pincel o Rango de color.")
             return
         self._pending_face_part = part
         if path in self.face_parse_running:
@@ -5112,7 +5947,8 @@ class MainWindow(QMainWindow):
 
     def on_mask_ai_done(self, path, result, kind="subject"):
         # Llamado desde el hilo de trabajo: guarda y avisa por señal.
-        self.mask_ai_running.discard((path, "sky") if kind == "sky" else path)
+        self.mask_ai_running.discard((path, kind) if kind in ("sky", "depth")
+                                     else path)
         if result is not None:
             self._store_mask_ai(path, kind, result)
         self.signals.mask_ai_ready.emit(path)
@@ -5133,8 +5969,12 @@ class MainWindow(QMainWindow):
         if labels is None:
             return
         if not labels.any():
-            self.statusBar().showMessage(
-                "No se encontró ninguna cara en la foto")
+            QMessageBox.information(
+                self, APP_NAME,
+                "No se encontró ninguna cara en esta foto.\n\n"
+                "Pasa cuando la cara está muy tapada (una mano delante),\n"
+                "muy de perfil o muy pequeña. Para la piel puedes usar el\n"
+                "Pincel o Rango de color.")
             return
         if pending:
             self._create_mask({"type": "face_part", "part": pending})
@@ -5150,16 +5990,24 @@ class MainWindow(QMainWindow):
             return
         cache = self.mask_ai_cache.get(path) or {}
         pending = self._pending_ai_mask
-        clave = "sky" if pending == "sky" else "subject"
+        clave = pending if pending in ("sky", "depth") else "subject"
         if pending and cache.get(clave) is None:
             return      # llego el otro mapa; este sigue calculandose
-        if not pending and cache.get("subject") is None and cache.get("sky") is None:
+        if (not pending and cache.get("subject") is None
+                and cache.get("sky") is None and cache.get("depth") is None):
             return
         self._pending_ai_mask = None
         if pending == "sky" and cache["sky"].max() <= 0.5:
             self.statusBar().showMessage("No se encontró cielo en la foto")
             return
-        if pending:
+        if pending == "depth":
+            self._create_mask({"type": "depth",
+                               "range": list(engine.DEPTH_DEFAULT_RANGE)})
+            self.depth_pick_btn.setChecked(True)
+            self.statusBar().showMessage(
+                "Rango de profundidad: haz clic en la foto sobre lo que "
+                "quieras marcar")
+        elif pending:
             self._create_mask({"type": pending})
             self.statusBar().showMessage("Máscara IA lista")
         else:
@@ -5217,7 +6065,7 @@ class MainWindow(QMainWindow):
         if m is None:
             self.preview.set_mask_overlay(None)
             return
-        self._show_mask_overlay(m)
+        self._show_mask_overlay(self._mask_owner() or m)
 
     def on_mask_dragging(self, _kind, mask):
         """Velo azul en vivo mientras arrastras una mascara nueva."""
@@ -5249,12 +6097,23 @@ class MainWindow(QMainWindow):
             return engine.transform_ai_map(base_map, self.current_edits, h, w)
 
         get_rango = None
-        if m.get("type") in engine.RANGE_TYPES:
+        if engine.mask_kinds(m) & set(engine.RANGE_TYPES):
             fuente = self._mask_fuente(h, w)
             if fuente is None:
                 self.preview.set_mask_overlay(None)
                 return
             get_rango = engine.range_getter(fuente, h, w)
+        if "depth" in engine.mask_kinds(m) and self.depth_show_map.isChecked():
+            prof = self._depth_view(h, w)
+            if prof is not None:
+                g = (prof * 255).astype(np.uint8)   # oscuro = cerca, claro = lejos
+                rgba = np.empty((h, w, 4), np.uint8)
+                rgba[..., 0] = rgba[..., 1] = rgba[..., 2] = g
+                rgba[..., 3] = 255
+                qimg = QImage(rgba.data, w, h, w * 4,
+                              QImage.Format_ARGB32).copy()
+                self.preview.set_mask_overlay(qimg, full_w / w)
+                return
         wmap = engine.mask_weight(m, h, w, get_ai, get_rango)
         if wmap is None:
             self.preview.set_mask_overlay(None)
@@ -5375,7 +6234,7 @@ class MainWindow(QMainWindow):
             "Haz clic en la foto sobre el color que quieras ajustar")
 
     def on_color_picked(self, color):
-        if self.range_pick_btn.isChecked():
+        if self.range_pick_btn.isChecked() or self.depth_pick_btn.isChecked():
             return      # lo atiende on_point_picked
         if self.mix_target_btn.isChecked():
             h, sat, _v, _a = color.getHsvF()
@@ -5997,6 +6856,14 @@ class MainWindow(QMainWindow):
         progress = QProgressDialog("Exportando…", "Cancelar", 0, len(items), self)
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(0)
+        # el adelanto de Ruido IA en segundo plano se aparta mientras tanto
+        self.exporting = True
+        try:
+            self._export_items(items, out_dir, sr_scale, progress)
+        finally:
+            self.exporting = False
+
+    def _export_items(self, items, out_dir, sr_scale, progress):
 
         import cv2
         done = 0
@@ -6046,8 +6913,8 @@ class MainWindow(QMainWindow):
                         f"Borrado generativo en {path.name}… (puede tardar)",
                         progress)
                 ai_masks = {}
-                mask_types = {m.get("type")
-                              for m in (edits.get("masks") or [])}
+                mask_types = set().union(*(engine.mask_kinds(m)
+                                           for m in (edits.get("masks") or [])))
                 if (mask_types & {"subject", "background"}
                         and masks_ai.model_available()):
                     ai_masks["subject"] = self._export_ai_step(
@@ -6059,9 +6926,14 @@ class MainWindow(QMainWindow):
                         path, "sky1-" + diskcache.result_key(base),
                         lambda b=base: masks_ai.sky_mask(b),
                         f"Cielo IA en {path.name}…", progress)
+                if "depth" in mask_types and masks_ai.depth_available():
+                    ai_masks["depth"] = self._export_ai_step(
+                        path, "dep1-" + diskcache.result_key(base),
+                        lambda b=base: masks_ai.depth_map(b),
+                        f"Profundidad IA en {path.name}…", progress)
                 if "face_part" in mask_types and face_parse.model_available():
                     ai_masks["face_labels"] = self._export_ai_step(
-                        path, "fpl-" + diskcache.result_key(base),
+                        path, "fpl2-" + diskcache.result_key(base),
                         lambda b=base: face_parse.parse_labels(b),
                         f"Retrato IA en {path.name}…", progress)
                 ai_masks = ai_masks or None

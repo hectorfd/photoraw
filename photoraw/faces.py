@@ -84,9 +84,27 @@ def _get_session():
     return _sessions[_model_name]
 
 
-def _detect_faces(bgr):
-    """Devuelve lista de landmarks (5 puntos por cara) en coordenadas de la imagen."""
+_detectores = {}
+
+
+def _detect_faces(bgr, threshold=0.7):
+    """Devuelve lista de landmarks (5 puntos por cara) en coordenadas de la imagen.
+    `threshold`: seguridad minima del detector (0..1). 0,7 para retocar
+    (mejor no tocar una cara dudosa); las mascaras de Retrato reintentan
+    mas bajo, para caras tapadas en parte (una mano, un sombrero)."""
     global _detector
+    if threshold != 0.7:
+        h, w = bgr.shape[:2]
+        scale = min(1280.0 / max(h, w), 1.0)
+        small = cv2.resize(bgr, (int(w * scale), int(h * scale))) if scale < 1.0 else bgr
+        det = _detectores.get(threshold)
+        if det is None:
+            det = _detectores[threshold] = cv2.FaceDetectorYN_create(
+                str(YUNET_MODEL), "", (320, 320), score_threshold=threshold)
+        det.setInputSize((small.shape[1], small.shape[0]))
+        _found, faces = det.detect(small)
+        return [] if faces is None else [
+            (f[4:14].reshape(5, 2) / scale).astype(np.float32) for f in faces]
     h, w = bgr.shape[:2]
     # detectar sobre una copia reducida acelera y es igual de fiable
     scale = min(1280.0 / max(h, w), 1.0)

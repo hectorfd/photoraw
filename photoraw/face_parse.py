@@ -70,6 +70,11 @@ def parse_labels(img):
                        cv2.COLOR_RGB2BGR)
     pts_list = faces._detect_faces(bgr)
     if not pts_list:
+        # cara tapada en parte (una mano, pelo, perfil): el detector duda y
+        # con su umbral normal no la daba. Para una MASCARA se puede probar
+        # mas bajo: si se equivoca, se ve en rojo y se borra la mascara
+        pts_list = faces._detect_faces(bgr, threshold=0.35)
+    if not pts_list:
         return labels
     sess = _get_session()
     input_name = sess.get_inputs()[0].name

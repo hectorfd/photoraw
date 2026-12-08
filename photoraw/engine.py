@@ -476,6 +476,15 @@ PROFILE_RECIPES = {
                   1.28, [(110.0, 0.22), (215.0, 0.25)]),
     "bw":        ([[0.0, 0.0], [0.22, 0.19], [0.5, 0.5], [0.78, 0.82], [1.0, 1.0]],
                   0.0, None),
+    # "RAW autentico" (la idea del perfil Authentic de Evoto 8.1): color
+    # natural, suave y armonioso. Contraste algo mas bajo que el Estandar y
+    # luces que llegan al blanco en curva suave; color moderado; los
+    # amarillo-verdosos (lo que deja la piel palida o verdosa) se calman y
+    # la piel recibe un poco de color. El cuarto valor es calidez: tine un
+    # pelin hacia el calido los medios tonos, sin tocar negros ni blancos.
+    "authentic": ([[0.0, 0.0], [0.22, 0.235], [0.5, 0.505], [0.78, 0.79],
+                   [0.92, 0.925], [1.0, 1.0]],
+                  1.16, [(25.0, 0.05), (75.0, -0.16), (100.0, -0.06)], 0.022),
 }
 
 # El perfil "RAW" no tiene receta a proposito: es la AUSENCIA de todas. Con
@@ -1688,6 +1697,39 @@ def range_getter(src, gh, gw, region=None):
     return get
 
 
+DEPTH_DEFAULT_RANGE = [0.0, 0.0, 0.25, 0.45]   # lo cercano
+
+
+def depth_range_at(v, ancho=0.08, fundido=0.15):
+    """Rango [a, b, c, d] centrado en la profundidad `v` (0 cerca, 1 lejos):
+    entero de b a c, y fundiendose hasta a y d. Lo usa el cuentagotas."""
+    b = max(0.0, v - ancho)
+    c = min(1.0, v + ancho)
+    return [round(max(0.0, b - fundido), 3), round(b, 3),
+            round(c, 3), round(min(1.0, c + fundido), 3)]
+
+
+def depth_weight(prof, rango):
+    """Peso de la mascara de profundidad: 1 entre b y c, sube de a a b y
+    baja de c a d (con curva suave, sin escalon)."""
+    a, b, c, d = [float(x) for x in (rango or DEPTH_DEFAULT_RANGE)]
+    sube = (np.ones_like(prof) if b <= 0.0 and a <= 0.0 else
+            _smoothstep((prof - a) / max(b - a, 1e-3)))
+    baja = (np.ones_like(prof) if c >= 1.0 and d >= 1.0 else
+            1.0 - _smoothstep((prof - c) / max(d - c, 1e-3)))
+    return np.minimum(sube, baja).astype(np.float32)
+
+
+def mask_kinds(mask):
+    """Tipos de una mascara y de sus componentes de interseccion: para saber
+    que mapas IA o de rango hacen falta."""
+    return {mask.get("type")} | {s.get("type") for s in mask.get("intersect") or []}
+
+
+def masks_need_range(masks):
+    return any(mask_kinds(m) & set(RANGE_TYPES) for m in masks or [])
+
+
 def mask_weight(mask, h, w, get_ai=None, get_rango=None):
     """Mapa de peso 0..1 de una mascara para una imagen de h x w.
     `get_ai(tipo)` provee el mapa de la segmentacion IA (o None).
@@ -1734,6 +1776,11 @@ def mask_weight(mask, h, w, get_ai=None, get_rango=None):
         wmap = get_ai("sky") if get_ai else None
         if wmap is None:
             return None
+    elif kind == "depth":
+        prof = get_ai("depth") if get_ai else None
+        if prof is None:
+            return None
+        wmap = depth_weight(prof, mask.get("range"))
     elif kind == "face_part":
         base_map = (get_ai("face_" + mask.get("part", "skin"))
                     if get_ai else None)
@@ -1744,6 +1791,14 @@ def mask_weight(mask, h, w, get_ai=None, get_rango=None):
         return None
     if mask.get("invert"):
         wmap = 1.0 - wmap
+    # Intersectar (como Lightroom): cada componente recorta la mascara; solo
+    # queda lo que esta en TODAS (cielo x degradado = solo la parte de
+    # arriba del cielo). Se multiplican los pesos, asi los fundidos se suman.
+    for sub in mask.get("intersect") or []:
+        sw = mask_weight(sub, h, w, get_ai, get_rango)
+        if sw is None:
+            return None      # su mapa IA aun se esta calculando
+        wmap = wmap * sw
     # el refinado va al final: el usuario pinta sobre lo que esta viendo
     wmap = _apply_refine(wmap, mask.get("refine"), h, w)
     return wmap.astype(np.float32)
@@ -1840,7 +1895,7 @@ def _blend_ai_masked(img, e, ai_masks, denoised, faced, base, is_raw=False):
 
     orig = img       # base tras geometria, antes de cualquier mezcla IA
     get_rango = None
-    if any(m.get("type") in RANGE_TYPES for m in todo):
+    if masks_need_range(todo):
         get_rango = range_getter(mask_source(img, is_raw), h, w)
     den_geo = fac_geo = None
     for m in todo:
@@ -2034,7 +2089,7 @@ def _apply_masks(img, e, ai_masks=None, region=None, fuente=None):
         return None if m0 is None else transform_ai_map(m0, e, gh, gw)
 
     get_rango = (range_getter(fuente, gh, gw, region) if fuente is not None
-                 and any(m.get("type") in RANGE_TYPES for m in todo) else None)
+                 and masks_need_range(todo) else None)
     for m in todo:
         wmap = mask_weight(m, gh, gw, get_ai, get_rango)
         if wmap is None:
@@ -2080,7 +2135,8 @@ def _apply_profile(img, name, base_lut=None):
     recipe = PROFILE_RECIPES.get(name)
     if recipe is None:
         return img
-    style, sat, matices = recipe
+    style, sat, matices = recipe[:3]
+    calidez = recipe[3] if len(recipe) > 3 else 0.0
 
     # base y estilo se componen en una sola tabla: estilo(base(x))
     if base_lut is not None:
@@ -2113,6 +2169,12 @@ def _apply_profile(img, name, base_lut=None):
         img -= lum
         img *= factor[..., None]
         img += lum
+        np.clip(img, 0.0, 1.0, out=img)
+    if calidez:
+        # mas en los medios que en los extremos: el blanco sigue blanco
+        medio = _luminance(img)
+        medio = (4.0 * medio * (1.0 - medio))[..., None]
+        img *= 1.0 + calidez * medio * np.array([1.0, 0.15, -1.0], np.float32)
         np.clip(img, 0.0, 1.0, out=img)
     return img
 
@@ -2160,6 +2222,37 @@ def _smoothstep(x):
     return out
 
 
+def _luz_percibida(img):
+    """Claridad como la ve el ojo, en la misma escala que la foto.
+
+    La luminancia de siempre (0,21 R + 0,72 G + 0,07 B) hecha sobre los
+    valores de la foto, que ya llevan la curva de pantalla, da a un rojo
+    intenso una luz de 0,21: al quitarle el color salia un gris casi negro.
+    Hecha en luz lineal y devuelta a la curva, ese rojo vale ~0,5, que es
+    el gris que espera el ojo (y el que da Lightroom)."""
+    lin = np.power(np.clip(img, 0.0, 1.0), 2.2)
+    y = lin @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    return np.power(np.maximum(y, 0.0), 1.0 / 2.2).astype(np.float32)
+
+
+def _poner_luz(img, antes):
+    """Devuelve a cada pixel la claridad percibida que tenia `antes`,
+    sin cambiarle el tono ni el color."""
+    ahora = _luz_percibida(img)
+    g = antes / np.maximum(ahora, 1e-4)
+    out = img * np.minimum(g, 4.0)[..., None]
+    # lo que se pasa de blanco no se corta canal a canal (torceria el tono):
+    # se acerca al gris de su misma luz
+    exceso = out.max(-1)
+    m = exceso > 1.0
+    if m.any():
+        y = np.minimum(antes[m], 1.0)[..., None]
+        o = out[m]
+        t = ((1.0 - y) / np.maximum(o.max(-1, keepdims=True) - y, 1e-4))
+        out[m] = y + (o - y) * np.clip(t, 0.0, 1.0)
+    return np.clip(out, 0.0, 1.0)
+
+
 def _apply_hsl(img, e, region=None):
     """Mezclador de color por bandas + color de punto.
 
@@ -2201,15 +2294,28 @@ def _apply_hsl(img, e, region=None):
     hg, sg, vg = guia[..., 0], guia[..., 1], guia[..., 2]
     # grises y casi negros no tienen matiz fiable; y cuanto mas color, mas
     # efecto (una pared crema no es «naranja» igual que una naranja)
-    w_base = _smoothstep((sg - 0.03) / 0.30) * _smoothstep(vg / 0.08)
+    # Medido 2026-12-08 en IMG_3210: con la rampa hasta 0,33 un color
+    # medio (sat 0,2) solo recibia el 40 % del efecto, y Rojo -100 quitaba
+    # el 64 % del color (Lightroom, casi todo). Ahora lo palido aun se mueve
+    # menos que lo intenso, pero desde poco color ya recibe casi todo.
+    w_base = _smoothstep((sg - 0.02) / 0.14) * _smoothstep(vg / 0.05)
     lum_guia = np.ascontiguousarray(_luminance(img))
 
     def parejo(mapa):
         # Una cara no tiene UN color: va del rojizo de la mejilla al
         # amarillento de la frente, y cada pixel caia en una mezcla distinta
         # de bandas -> la piel salia a manchas. El mapa se alisa dentro de
-        # cada zona (siguiendo los contornos de la foto, sin derramarse)
-        return _guided(lum_guia, mapa, max(3.0, 0.012 * lado), 0.004)
+        # cada zona (siguiendo los contornos de la foto, sin derramarse).
+        # Antes el radio era el triple y el alisado se comia los objetos de
+        # color pequenos (Azul -100 en una prenda: solo -18 %): radio menor
+        # y, donde el mapa propio del pixel pide MAS que el alisado, se
+        # queda con la media de los dos.
+        liso = _guided(lum_guia, mapa, max(2.0, 0.004 * lado), 0.002)
+        if liso.shape != mapa.shape:
+            return liso
+        mas = np.abs(mapa) > np.abs(liso)
+        liso[mas] = 0.5 * (liso[mas] + mapa[mas])
+        return liso
 
     dh = np.zeros_like(hg)     # giro de matiz, en grados
     ds = np.zeros_like(hg)     # saturacion, -1..1
@@ -2248,16 +2354,22 @@ def _apply_hsl(img, e, region=None):
         dh *= w_base
         dh = parejo(dh)
         y0 = _luminance(img)
+        yp0 = _luz_percibida(img)
         hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
         hsv[..., 0] += dh
         hsv[..., 0] %= 360.0
         img = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
         img = _set_lum(img, np.clip(_luminance(img), 0.0, 1.0), y0)
+        img = _poner_luz(img, yp0)
 
     # 3. saturacion (sin salirse de gama) y luminancia (luz de verdad)
     if ds.any():
         ds *= w_base
+        yp0 = _luz_percibida(img)
         img = _saturate(img, np.maximum(1.0 + parejo(ds), 0.0))
+        # quitar color a un rojo o un azul ya no lo oscurece: queda el gris
+        # de la claridad que tenia
+        img = _poner_luz(img, yp0)
     if dl.any():
         dl *= w_base
         dl = np.clip(parejo(dl), -1.0, 1.0)
@@ -2385,7 +2497,7 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
             img = img.copy()   # apply_edits pinta encima; nunca sobre la base
     # las mascaras de rango eligen sobre la foto SIN ajustes: se guarda aqui
     fuente = (mask_source(img, is_raw)
-              if any(m.get("type") in RANGE_TYPES for m in e.get("masks") or [])
+              if masks_need_range(e.get("masks"))
               else None)
     if denoised is not None or faced is not None:
         img = _blend_ai_masked(img, e, ai_masks, denoised, faced, base,
