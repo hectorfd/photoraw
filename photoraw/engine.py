@@ -398,6 +398,14 @@ DEFAULT_EDITS = {
     "glow_mode": "orton",        # clave de GLOW_MODES
     "glow_amount": 0.0,          # 0 .. 100
     "glow_smooth": 50.0,         # 0 .. 100  radio del difuminado
+    # Luz (como el "Brillo" nuevo de Lightroom): nace de lo claro de la foto
+    "light_style": "bloom",      # clave de LIGHT_STYLES
+    "light_amount": 0.0,         # 0 .. 100
+    "light_range": 50.0,         # 0 .. 100  cuanto de lo claro emite luz
+    "light_spread": 50.0,        # 0 .. 100  hasta donde llega
+    "light_warmth": 0.0,         # -100 .. 100  fria / calida
+    "light_direction": 0.0,      # -90 .. 90  grados (rayos): 0 = cae vertical
+    "light_smooth": 50.0,        # 0 .. 100
     # Grano de pelicula
     "grain_amount": 0.0,   # 0 .. 100
     "grain_size": 25.0,    # 0 .. 100
@@ -523,6 +531,13 @@ DEFAULT_EDITS.update({
 #    "adjust": {"exposure": ..., "contrast": ..., ...}}
 # Las coordenadas son relativas a la foto YA recortada/girada (lo que se ve)
 DEFAULT_EDITS.update({"masks": []})
+
+# Logo / marca de agua de la foto: None, o
+#   {"path": ruta del PNG, "x", "y": centro 0..1 sobre la foto final (ya
+#    recortada), "size": ancho del logo en fraccion del ancho de la foto,
+#    "opacity": 0..100, "anchor": [col, fila] 0..2 si esta pegado a una
+#    esquina o borde (None si lo pusiste a mano), "margin": fraccion}
+DEFAULT_EDITS.update({"watermark": None})
 
 # La curva de la mascara va aparte de los demas ajustes: todos ellos son un
 # numero (y valen 0 cuando no se tocan), mientras que esto es una lista de
@@ -692,7 +707,18 @@ def _tone_curve_lut(exposure, contrast, shadows, highlights, whites, blacks,
     #    apaga hacia el otro: el blanco mueve sobre todo el cuarto de arriba,
     #    el negro el de abajo, y los medios tonos casi no se enteran.
     if whites or blacks:
-        x = x + whites * 0.22 * x ** 3 + blacks * 0.22 * (1.0 - x) ** 3
+        x0 = x
+        x = x0 + whites * 0.22 * x0 ** 3
+        if blacks < 0:
+            x = x + blacks * 0.22 * (1.0 - x0) ** 3
+        elif blacks > 0:
+            # Subir Negros ABRE lo casi negro, pero el negro puro se queda
+            # en 0. Antes se sumaba 0,22 * (1-x)^3: con +100 el negro pasaba
+            # a gris al 22 % y la foto entera se veia lavada, como con un
+            # velo mate (2026-12-08, IMG_3210). Ahora la subida empieza en
+            # cero, es maxima hacia 0,15 y se apaga antes de los medios.
+            zona = np.clip(1.0 - 2.0 * x0, 0.0, 1.0)
+            x = x + blacks * 1.4 * x0 * zona * zona
         x = np.clip(x, 0.0, 1.0)
 
     # 2. Sombras y luces: se ESTIRA la zona, no se le suma luz.
@@ -1759,7 +1785,13 @@ def mask_weight(mask, h, w, get_ai=None, get_rango=None):
         f = max(mask.get("feather", 50.0) / 100.0, 0.02)
         xs = np.arange(w, dtype=np.float32)[None, :]
         ys = np.arange(h, dtype=np.float32)[:, None]
-        nd = np.sqrt(((xs - cx) / rx) ** 2 + ((ys - cy) / ry) ** 2)
+        dx, dy = xs - cx, ys - cy
+        ang = math.radians(float(mask.get("angle", 0.0)))
+        if ang:
+            # elipse girada: se miden las distancias en sus propios ejes
+            c, s_ = math.cos(ang), math.sin(ang)
+            dx, dy = dx * c + dy * s_, -dx * s_ + dy * c
+        nd = np.sqrt((dx / rx) ** 2 + (dy / ry) ** 2)
         wmap = _smoothstep((1.0 + f - nd) / (2.0 * f))
     elif kind == "poly":
         wmap = _poly_weight(mask, h, w)
@@ -1791,14 +1823,23 @@ def mask_weight(mask, h, w, get_ai=None, get_rango=None):
         return None
     if mask.get("invert"):
         wmap = 1.0 - wmap
-    # Intersectar (como Lightroom): cada componente recorta la mascara; solo
-    # queda lo que esta en TODAS (cielo x degradado = solo la parte de
-    # arriba del cielo). Se multiplican los pesos, asi los fundidos se suman.
+    # Componentes (como Lightroom), en orden, cada uno con su "op":
+    #   intersect: solo queda lo que esta en las dos (se multiplican)
+    #   subtract:  se quita lo que cubre el componente
+    #   add:       se suma lo que cubre (se queda el mayor de los dos)
+    # La lista se llama "intersect" por historia: al principio solo habia
+    # interseccion y asi siguen valiendo las fotos ya editadas.
     for sub in mask.get("intersect") or []:
         sw = mask_weight(sub, h, w, get_ai, get_rango)
         if sw is None:
             return None      # su mapa IA aun se esta calculando
-        wmap = wmap * sw
+        op = sub.get("op", "intersect")
+        if op == "subtract":
+            wmap = wmap * (1.0 - sw)
+        elif op == "add":
+            wmap = np.maximum(wmap, sw)
+        else:
+            wmap = wmap * sw
     # el refinado va al final: el usuario pinta sobre lo que esta viendo
     wmap = _apply_refine(wmap, mask.get("refine"), h, w)
     return wmap.astype(np.float32)
@@ -2467,6 +2508,84 @@ def _check(stop):
         raise Stale()
 
 
+_logo_cache = {}
+
+
+def load_logo(path):
+    """El logo como RGBA float32 con el color ya multiplicado por su
+    transparencia (asi al reducirlo no salen bordes oscuros). Se guarda en
+    memoria mientras el archivo no cambie. None si no se puede leer."""
+    import os
+    try:
+        st = os.stat(path)
+    except (OSError, TypeError):
+        return None
+    clave = (st.st_mtime, st.st_size)
+    hit = _logo_cache.get(path)
+    if hit and hit[0] == clave:
+        return hit[1]
+    try:
+        im = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_UNCHANGED)
+    except Exception:
+        im = None
+    if im is None:
+        return None
+    if im.dtype == np.uint16:
+        im = (im / 257.0).astype(np.uint8)
+    if im.ndim == 2:
+        im = cv2.cvtColor(im, cv2.COLOR_GRAY2BGRA)
+    elif im.shape[2] == 3:
+        im = cv2.cvtColor(im, cv2.COLOR_BGR2BGRA)
+    rgba = cv2.cvtColor(im, cv2.COLOR_BGRA2RGBA).astype(np.float32) / 255.0
+    rgba[..., :3] *= rgba[..., 3:4]
+    _logo_cache[path] = (clave, rgba)
+    while len(_logo_cache) > 4:
+        _logo_cache.pop(next(iter(_logo_cache)))
+    return rgba
+
+
+def apply_watermark(img, wm, region=None):
+    """Pone el logo sobre la foto ya revelada (uint8 RGB). Va lo ultimo de
+    todo: ningun ajuste le cambia el color. Con `region` (vista de detalle)
+    se coloca respecto a la foto entera y se pinta solo el trozo que cae."""
+    if not wm or not wm.get("path"):
+        return img
+    logo = load_logo(wm["path"])
+    if logo is None:
+        return img
+    h, w = img.shape[:2]
+    gh, gw, oy, ox = region if region else (h, w, 0, 0)
+    lh, lw = logo.shape[:2]
+    tw = max(int(round(float(wm.get("size", 0.2)) * gw)), 2)
+    th = max(int(round(lh * tw / lw)), 1)
+    rs = cv2.resize(logo, (tw, th), interpolation=(
+        cv2.INTER_AREA if tw < lw else cv2.INTER_CUBIC))
+    if wm.get("anchor"):
+        # pegado a una esquina/borde: el mismo margen en pixeles por los
+        # dos lados, con la forma real de ESTA foto (vertical u horizontal)
+        fx, fy = wm["anchor"]
+        m = float(wm.get("margin", 0.03)) * gw
+        cx = (m + tw / 2.0, gw / 2.0, gw - m - tw / 2.0)[int(fx)]
+        cy = (m + th / 2.0, gh / 2.0, gh - m - th / 2.0)[int(fy)]
+    else:
+        cx = float(wm.get("x", 0.5)) * gw
+        cy = float(wm.get("y", 0.5)) * gh
+    x0 = int(round(cx - tw / 2.0)) - ox
+    y0 = int(round(cy - th / 2.0)) - oy
+    ax0, ay0 = max(x0, 0), max(y0, 0)
+    ax1, ay1 = min(x0 + tw, w), min(y0 + th, h)
+    if ax1 <= ax0 or ay1 <= ay0:
+        return img
+    trozo = np.clip(rs[ay0 - y0:ay1 - y0, ax0 - x0:ax1 - x0], 0.0, 1.0)
+    op = min(max(float(wm.get("opacity", 100.0)) / 100.0, 0.0), 1.0)
+    a = trozo[..., 3:4] * op
+    zona = img[ay0:ay1, ax0:ax1].astype(np.float32)
+    img[ay0:ay1, ax0:ax1] = np.clip(
+        zona * (1.0 - a) + trozo[..., :3] * (255.0 * op) + 0.5, 0, 255
+    ).astype(np.uint8)
+    return img
+
+
 def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
                 is_raw=False, should_stop=None, region=None, stats=None,
                 camera=None, wb_color=None):
@@ -2641,7 +2760,9 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
     draft = bool(e.get("_draft_skip_detail"))
     if draft:
         img = _apply_creative(img, e, should_stop, region)
-        return (np.clip(img, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+        return apply_watermark(
+            (np.clip(img, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8),
+            e.get("watermark"), region)
 
     _check(should_stop)
 
@@ -2701,7 +2822,7 @@ def apply_edits(base, edits, ai_masks=None, denoised=None, faced=None,
 
     img *= 255.0
     img += 0.5
-    return img.astype(np.uint8)
+    return apply_watermark(img.astype(np.uint8), e.get("watermark"), region)
 
 
 # Estado de animo: cada receta es una interpretacion de color completa, del
@@ -2923,6 +3044,110 @@ def _glow(img, e, region):
     return img
 
 
+LIGHT_STYLES = ("bloom", "rays", "halation")
+
+
+def _blur_ancho(x, sigma):
+    """Desenfoque gaussiano grande sin pagar su precio: por encima de 12 px
+    se reduce la imagen, se difumina pequena y se vuelve a subir (para un
+    halo de luz no hay diferencia visible y va decenas de veces mas rapido)."""
+    if sigma <= 12.0:
+        return cv2.GaussianBlur(x, (0, 0), max(sigma, 0.3))
+    h, w = x.shape[:2]
+    q = sigma / 12.0
+    pw, ph = max(int(w / q), 4), max(int(h / q), 4)
+    peq = cv2.resize(x, (pw, ph), interpolation=cv2.INTER_AREA)
+    peq = cv2.GaussianBlur(peq, (0, 0), 12.0)
+    return cv2.resize(peq, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def _light(img, e, region):
+    """Luz: resplandor, rayos o halacion que NACEN de las zonas claras de la
+    foto (un claro entre los arboles, una ventana, el cielo), en vez de
+    pintarlos con mascaras.
+
+    - Resplandor: la luz se abre en un halo amplio a varias escalas, como
+      con niebla o con un filtro de difusion.
+    - Rayos: la luz se arrastra en una direccion (Dirección), como el sol
+      entrando entre ramas con bruma. Los huecos claros hacen los haces.
+    - Halación: el brillo rojizo de la pelicula alrededor de las luces.
+
+    Rango decide cuanto de lo claro emite (bajo = solo lo mas brillante),
+    Extender hasta donde llega, Calidez su color y Suavizado lo difuminado
+    que es el foco de luz. Se calcula a ~640 px y se sube: es luz suave,
+    no tiene detalle que perder, y asi va rapido incluso arrastrando."""
+    amt = e.get("light_amount", 0.0) / 100.0
+    if amt <= 0:
+        return img
+    estilo = e.get("light_style", "bloom")
+    rango = e.get("light_range", 50.0) / 100.0
+    ext = e.get("light_spread", 50.0) / 100.0
+    calidez = e.get("light_warmth", 0.0) / 100.0
+    suave = e.get("light_smooth", 50.0) / 100.0
+    h, w = img.shape[:2]
+    gh, gw = region[:2] if region else (h, w)
+    f = min(1.0, 640.0 / max(gh, gw))
+    sw, sh = max(int(round(w * f)), 8), max(int(round(h * f)), 8)
+    peq = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
+    lado = max(gh, gw) * f          # lado largo de la foto ENTERA, a escala
+
+    # el foco: lo claro, con un corte suave (Suavizado lo ablanda)
+    lum = _luminance(peq)
+    umbral = 0.92 - 0.45 * rango
+    ancho = 0.04 + 0.20 * suave
+    foco = peq * _smoothstep((lum - umbral) / ancho + 0.5)[..., None]
+    if suave > 0:
+        foco = cv2.GaussianBlur(foco, (0, 0), 0.3 + suave * lado * 0.006)
+
+    if estilo == "rays":
+        # arrastre en una direccion con caida exponencial: cada punto claro
+        # deja una estela hacia donde "viaja" la luz
+        ang = math.radians(float(e.get("light_direction", 0.0)))
+        dx, dy = math.sin(ang), math.cos(ang)
+        largo = max(lado * (0.08 + 0.55 * ext), 4.0)
+        n = int(min(largo * 2.0, 600))
+        k = int(math.ceil(largo * 2.0)) * 2 + 1
+        ker = np.zeros((k, k), np.float32)
+        c = k // 2
+        t = np.linspace(0.0, 2.0 * largo, n, dtype=np.float32)
+        pesos = np.exp(-t / largo)
+        # correlacion: el punto x recibe la luz de x - t*d
+        xs = np.clip(np.round(c - t * dx).astype(int), 0, k - 1)
+        ys = np.clip(np.round(c - t * dy).astype(int), 0, k - 1)
+        np.add.at(ker, (ys, xs), pesos)
+        ker /= max(float(ker.sum()), 1e-6)
+        luz = cv2.filter2D(foco, -1, ker, borderType=cv2.BORDER_CONSTANT)
+        luz = cv2.GaussianBlur(luz, (0, 0), 0.6 + lado * 0.002)
+        luz *= 2.6
+    elif estilo == "halation":
+        r = lado * (0.004 + 0.02 * ext)
+        luz = _blur_ancho(foco, r) * 1.6
+        lumz = _luminance(luz)[..., None]
+        luz = lumz * np.array([1.0, 0.35, 0.12], np.float32) * 1.8
+    else:
+        # resplandor: suma de tres escalas, de cerca a lejos
+        r = lado * (0.01 + 0.06 * ext)
+        luz = (_blur_ancho(foco, r) * 0.5
+               + _blur_ancho(foco, r * 2.5) * 0.35
+               + _blur_ancho(foco, r * 6.0) * 0.25) * 3.2
+
+    if calidez:
+        if calidez > 0:
+            tinte = np.array([1.0 + 0.30 * calidez, 1.0 + 0.06 * calidez,
+                              1.0 - 0.45 * calidez], np.float32)
+        else:
+            c_ = -calidez
+            tinte = np.array([1.0 - 0.35 * c_, 1.0 - 0.05 * c_,
+                              1.0 + 0.30 * c_], np.float32)
+        luz = luz * tinte
+    luz = cv2.resize(np.clip(luz * amt, 0.0, 1.0), (w, h),
+                     interpolation=cv2.INTER_LINEAR)
+    # en modo trama: suma luz sin quemar ni ensuciar los negros
+    img = 1.0 - (1.0 - img) * (1.0 - luz)
+    np.clip(img, 0.0, 1.0, out=img)
+    return img
+
+
 def _apply_creative(img, e, should_stop=None, region=None):
     """Efectos creativos: los que se VEN mientras los ajustas.
 
@@ -2938,6 +3163,7 @@ def _apply_creative(img, e, should_stop=None, region=None):
     _check(should_stop)
     img = _mystical(img, e, region)
     img = _glow(img, e, region)
+    img = _light(img, e, region)
     _check(should_stop)
 
     # Grano de pelicula: monocromatico, mas fuerte en tonos medios (como el

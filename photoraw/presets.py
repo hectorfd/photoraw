@@ -46,13 +46,14 @@ GROUPS = [
     ("ai",       "Ruido y rostros con IA",  _keys("ai_denoise", "ai_face"), True),
     ("effects",  "Efectos (dramático, virado, mate, brillo…)",
      _keys("dramatic_", "mood_", "tone_hi_", "tone_sh_", "tone_balance",
-           "matte_", "mystical_", "glow_"), True),
+           "matte_", "mystical_", "glow_", "light_"), True),
     ("grain",    "Grano de película",       _keys("grain_"), True),
     ("calib",    "Calibración de cámara",   _keys("cal_"), True),
     ("lens",     "Corrección de lente",     _keys("lens_"), True),
     ("masks",    "Máscaras (degradados, pincel, IA)", _keys("masks"), False),
     ("crop",     "Recorte, giro y enderezado",
      _keys("crop", "straighten", "rot90", "flip_h", "flip_v"), False),
+    ("watermark", "Logo (marca de agua)", _keys("watermark"), False),
 ]
 
 _ASSIGNED = {k for _i, _l, keys, _d in GROUPS for k in keys}

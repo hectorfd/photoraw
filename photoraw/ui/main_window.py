@@ -150,6 +150,12 @@ GLOW_OPTIONS = [
     ("Efecto Orton suave",  "orton_soft"),
 ]
 
+LIGHT_OPTIONS = [
+    ("Resplandor", "bloom"),
+    ("Rayos de luz", "rays"),
+    ("Halación (película)", "halation"),
+]
+
 # Efectos creativos, en el mismo orden en que se aplican en el revelado.
 # Una fila que empieza por "@combo" es un desplegable en vez de un deslizador.
 EFFECT_SECTIONS = [
@@ -184,6 +190,15 @@ EFFECT_SECTIONS = [
         ("@combo", "glow_mode", "Tipo", GLOW_OPTIONS),
         ("glow_amount", "Cantidad",  0, 100, 1.0),
         ("glow_smooth", "Suavizado", 0, 100, 1.0),
+    ]),
+    ("Luz (resplandor y rayos)", [
+        ("@combo", "light_style", "Estilo", LIGHT_OPTIONS),
+        ("light_amount",    "Cantidad",   0, 100, 1.0),
+        ("light_range",     "Rango",      0, 100, 1.0),
+        ("light_spread",    "Extender",   0, 100, 1.0),
+        ("light_warmth",    "Calidez", -100, 100, 1.0),
+        ("light_direction", "Dirección", -90, 90, 1.0),
+        ("light_smooth",    "Suavizado",  0, 100, 1.0),
     ]),
     ("Grano de película", [
         ("grain_amount", "Cantidad", 0, 100, 1.0),
@@ -420,6 +435,7 @@ EDIT_LABELS.update({f"hsl_{band}_{c}": f"{lab} ({name})"
                                     ("l", "luminancia"))})
 EDIT_LABELS.update({
     "mood_preset": "Receta de color", "glow_mode": "Tipo de brillo",
+    "light_style": "Estilo de luz",
     "profile": "Perfil", "masks": "Máscaras", "crop": "Recorte",
     "rot90": "Giro", "flip_h": "Volteo horizontal",
     "flip_v": "Volteo vertical", "pc_sample": "Color muestreado",
@@ -1249,6 +1265,7 @@ class PhotoView(QGraphicsView):
     hoverLeft = Signal()
     # nivelar: linea trazada sobre la foto, en pixeles de la foto
     levelDrawn = Signal(float, float, float, float)
+    logoMoved = Signal(float, float, bool)   # centro 0..1, ¿sigue arrastrando?
 
     _HANDLES = ["tl", "t", "tr", "l", "r", "bl", "b", "br"]
     _CURSORS = {"tl": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor,
@@ -1307,7 +1324,7 @@ class PhotoView(QGraphicsView):
         self._mask_poly.hide()
         self._mask_handle_items = {}
         # v0..v7: las esquinas del rectangulo/poligono, que se mueven sueltas
-        for name in ("p0", "p1", "c", "l", "r", "t", "b",
+        for name in ("p0", "p1", "c", "l", "r", "t", "b", "rot",
                      "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"):
             it = self._scene.addEllipse(QRectF(-7, -7, 14, 14), mh_pen,
                                         QColor(255, 255, 255))
@@ -1598,13 +1615,28 @@ class PhotoView(QGraphicsView):
         else:
             cx, cy = m["cx"] * w, m["cy"] * h
             rx, ry = m["rx"] * w, m["ry"] * h
-            self._mask_ellipse.setRect(QRectF(cx - rx, cy - ry, 2 * rx, 2 * ry))
+            ang = float(m.get("angle", 0.0))
+            co, si = math.cos(math.radians(ang)), math.sin(math.radians(ang))
+            self._mask_ellipse.setRect(QRectF(-rx, -ry, 2 * rx, 2 * ry))
+            self._mask_ellipse.setPos(cx, cy)
+            self._mask_ellipse.setRotation(ang)
             self._mask_ellipse.show()
-            for name, (px, py) in (("c", (cx, cy)), ("l", (cx - rx, cy)),
-                                   ("r", (cx + rx, cy)), ("t", (cx, cy - ry)),
-                                   ("b", (cx, cy + ry))):
+            # el tirador de girar queda por encima del de arriba, a una
+            # distancia fija en pantalla (se ve igual con cualquier zoom)
+            extra = 34.0 / max(self.transform().m11(), 1e-6)
+            puntos = (("c", (cx, cy)),
+                      ("l", (cx - rx * co, cy - rx * si)),
+                      ("r", (cx + rx * co, cy + rx * si)),
+                      ("t", (cx + ry * si, cy - ry * co)),
+                      ("b", (cx - ry * si, cy + ry * co)),
+                      ("rot", (cx + (ry + extra) * si, cy - (ry + extra) * co)))
+            for name, (px, py) in puntos:
                 self._mask_handle_items[name].setPos(px, py)
                 self._mask_handle_items[name].show()
+            self._mask_line.setLine(cx + ry * si, cy - ry * co,
+                                    cx + (ry + extra) * si,
+                                    cy - (ry + extra) * co)
+            self._mask_line.show()
 
     def _mask_handle_hit(self, view_pos):
         if self._mask_edit is None:
@@ -1648,12 +1680,22 @@ class PhotoView(QGraphicsView):
                 if i < len(pts):
                     pts[i] = [cl(pos.x() / w), cl(pos.y() / h)]
         else:
+            ang = math.radians(float(m.get("angle", 0.0)))
+            co, si = math.cos(ang), math.sin(ang)
+            dx, dy = pos.x() - m["cx"] * w, pos.y() - m["cy"] * h
             if k == "c":
                 m["cx"], m["cy"] = cl(pos.x() / w), cl(pos.y() / h)
             elif k in ("l", "r"):
-                m["rx"] = max(abs(pos.x() / w - m["cx"]), 0.02)
+                # lo que te alejas a lo largo de su eje, aunque este girada
+                m["rx"] = max(abs(dx * co + dy * si) / w, 0.02)
             elif k in ("t", "b"):
-                m["ry"] = max(abs(pos.y() / h - m["cy"]), 0.02)
+                m["ry"] = max(abs(-dx * si + dy * co) / h, 0.02)
+            elif k == "rot":
+                a = math.degrees(math.atan2(dx, -dy))
+                # Mayus: de 15 en 15 grados, para dejarla recta facil
+                if QApplication.keyboardModifiers() & Qt.ShiftModifier:
+                    a = round(a / 15.0) * 15.0
+                m["angle"] = round((a + 180.0) % 360.0 - 180.0, 2)
         self._update_mask_handles()
         self.maskEdited.emit(True)
 
@@ -1729,6 +1771,21 @@ class PhotoView(QGraphicsView):
         c, s_ = math.cos(a), math.sin(a)
         escala = max((w * c + h * s_) / w, (w * s_ + h * c) / h) if deg else 1.0
         self._item.setScale(escala)
+
+    def set_logo_mode(self, on):
+        """Mover el logo: clic o arrastre sobre la foto pone ahi su centro."""
+        self._logo_mode = on
+        self._logo_drag = False
+        self.setCursor(Qt.SizeAllCursor if on else Qt.ArrowCursor)
+
+    def _logo_pos(self, event):
+        pos = self.mapToScene(event.position().toPoint())
+        pw = self._item.pixmap().width()
+        ph = self._item.pixmap().height()
+        if not pw or not ph:
+            return None
+        return (min(max(pos.x() / pw, 0.0), 1.0),
+                min(max(pos.y() / ph, 0.0), 1.0))
 
     def set_level_mode(self, on):
         """Herramienta de nivelar: arrastras sobre algo que deberia estar
@@ -2002,6 +2059,13 @@ class PhotoView(QGraphicsView):
         self.zoomChanged.emit(target)
 
     def mousePressEvent(self, event):
+        if (getattr(self, "_logo_mode", False) and self._has_photo
+                and event.button() == Qt.LeftButton):
+            p = self._logo_pos(event)
+            if p:
+                self._logo_drag = True
+                self.logoMoved.emit(p[0], p[1], True)
+            return
         if (getattr(self, "_level_mode", False) and self._has_photo
                 and event.button() == Qt.LeftButton):
             self._level_start = self.mapToScene(event.position().toPoint())
@@ -2055,6 +2119,11 @@ class PhotoView(QGraphicsView):
                 self.hoverPoint.emit(pos.x() / pw, pos.y() / ph)
             else:
                 self.hoverLeft.emit()
+        if getattr(self, "_logo_drag", False):
+            p = self._logo_pos(event)
+            if p:
+                self.logoMoved.emit(p[0], p[1], True)
+            return
         if getattr(self, "_level_start", None) is not None:
             pos = self.mapToScene(event.position().toPoint())
             a = self._level_start
@@ -2069,7 +2138,8 @@ class PhotoView(QGraphicsView):
         if (self._mask_edit is not None and self._has_photo
                 and not self._brush_mode and self._mask_draw is None):
             hit = self._mask_handle_hit(event.position().toPoint())
-            self.setCursor(Qt.SizeAllCursor if hit else Qt.ArrowCursor)
+            self.setCursor(Qt.CrossCursor if hit == "rot"
+                           else Qt.SizeAllCursor if hit else Qt.ArrowCursor)
         if self._crop_mode and self._has_photo:
             if self._crop_drag is not None:
                 self._drag_crop(self.mapToScene(event.position().toPoint()))
@@ -2089,6 +2159,12 @@ class PhotoView(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if getattr(self, "_logo_drag", False):
+            self._logo_drag = False
+            p = self._logo_pos(event)
+            if p:
+                self.logoMoved.emit(p[0], p[1], False)
+            return
         if getattr(self, "_level_start", None) is not None:
             a = self._level_start
             b = self.mapToScene(event.position().toPoint())
@@ -2225,6 +2301,7 @@ class MainWindow(QMainWindow):
         self.mask_ai_running = set()
         self._pending_ai_mask = None      # tipo de mascara esperando su mapa
         self._intersect_target = None     # mascara que recibe el siguiente componente
+        self._intersect_op = "intersect"  # como se combina: intersect/subtract/add
         self.face_parse_running = set()
         self._pending_face_part = None    # zona de retrato esperando su mapa
         self.mask_brush_on = False
@@ -2528,6 +2605,7 @@ class MainWindow(QMainWindow):
         # (distorsion y vineteado cambian la forma y el encuadre)
         self.lens_box = lens_box
         right_layout.addWidget(cal_box)
+        right_layout.addWidget(self._build_logo_box())
         right_layout.addStretch()
         # arrastrar sobre el histograma mueve Negros/Sombras/Exposicion/
         # Luces/Blancos (los deslizadores ya existen a estas alturas)
@@ -2581,6 +2659,7 @@ class MainWindow(QMainWindow):
         self.panel_stack.addWidget(self._build_mask_panel())
         self.preview.maskDrawn.connect(self.on_mask_drawn)
         self.preview.levelDrawn.connect(self._on_level_drawn)
+        self.preview.logoMoved.connect(self._on_logo_moved)
         self.preview.hoverPoint.connect(self._on_photo_hover)
         self.preview.hoverLeft.connect(self._on_photo_leave)
         self.preview.maskDragging.connect(self.on_mask_dragging)
@@ -2639,6 +2718,242 @@ class MainWindow(QMainWindow):
         self.busy_bar.setTextVisible(False)
         self.statusBar().addPermanentWidget(self.busy_bar)
         self.busy_bar.hide()
+
+    # ---------- logo / marca de agua ----------
+
+    LOGO_FLECHAS = [["mdi6.arrow-top-left", "mdi6.arrow-up", "mdi6.arrow-top-right"],
+                    ["mdi6.arrow-left", "mdi6.circle-small", "mdi6.arrow-right"],
+                    ["mdi6.arrow-bottom-left", "mdi6.arrow-down",
+                     "mdi6.arrow-bottom-right"]]
+
+    def _build_logo_box(self):
+        box = QGroupBox("Logo (marca de agua)")
+        v = QVBoxLayout(box)
+        v.setSpacing(8)
+        fila = QHBoxLayout()
+        self.logo_put_btn = QPushButton(icon("mdi6.watermark"), "Poner logo")
+        self.logo_put_btn.setToolTip(
+            "Pone tu logo en esta foto (el último que usaste).\n"
+            "La primera vez te pide elegir la imagen: mejor un PNG con\n"
+            "fondo transparente.")
+        self.logo_put_btn.clicked.connect(self.put_logo)
+        cambiar = QPushButton(icon("mdi6.folder-image"), "Cambiar…")
+        cambiar.setToolTip("Elegir otra imagen de logo (PNG, JPG)")
+        cambiar.clicked.connect(lambda: self.put_logo(elegir=True))
+        quitar = QPushButton(icon("mdi6.close"), "Quitar")
+        quitar.setToolTip("Quita el logo de esta foto")
+        quitar.clicked.connect(self.remove_logo)
+        fila.addWidget(self.logo_put_btn, 1)
+        fila.addWidget(cambiar)
+        fila.addWidget(quitar)
+        v.addLayout(fila)
+        self.logo_name = QLabel()
+        self.logo_name.setStyleSheet("color: #8a8a8a;")
+        self.logo_name.setWordWrap(True)
+        v.addWidget(self.logo_name)
+
+        self.logo_controls = QWidget()
+        cv = QVBoxLayout(self.logo_controls)
+        cv.setContentsMargins(0, 0, 0, 0)
+        cv.setSpacing(8)
+        pos_row = QHBoxLayout()
+        pos_label = QLabel("Posición")
+        pos_label.setMinimumWidth(92)
+        pos_row.addWidget(pos_label, 0, Qt.AlignTop)
+        rejilla = QGridLayout()
+        rejilla.setSpacing(3)
+        self.logo_anchor_btns = {}
+        for fy in range(3):
+            for fx in range(3):
+                b = QPushButton(icon(self.LOGO_FLECHAS[fy][fx]), "")
+                b.setCheckable(True)
+                b.setFixedSize(30, 26)
+                b.setToolTip("Pegar el logo a esta esquina o borde")
+                b.clicked.connect(lambda _c, a=(fx, fy): self.set_logo_anchor(a))
+                rejilla.addWidget(b, fy, fx)
+                self.logo_anchor_btns[(fx, fy)] = b
+        pos_row.addLayout(rejilla)
+        pos_row.addStretch()
+        self.logo_move_btn = QPushButton(icon("mdi6.cursor-move"), "Mover\na mano")
+        self.logo_move_btn.setCheckable(True)
+        self.logo_move_btn.setToolTip(
+            "Actívalo y haz clic o arrastra sobre la foto: el logo se\n"
+            "pone donde quieras. Vuelve a pulsarlo para terminar.")
+        self.logo_move_btn.toggled.connect(self.toggle_logo_move)
+        pos_row.addWidget(self.logo_move_btn, 0, Qt.AlignTop)
+        cv.addLayout(pos_row)
+
+        self.logo_sliders = {}
+        for key, texto, lo, hi, defecto, pista in (
+                ("size", "Tamaño", 2, 60, 18,
+                 "Ancho del logo, en % del ancho de la foto"),
+                ("opacity", "Opacidad", 5, 100, 100,
+                 "100 = logo entero; menos = se transparenta"),
+                ("margin", "Margen", 0, 15, 3,
+                 "Separación del borde de la foto (en %), cuando está\n"
+                 "pegado a una esquina o borde")):
+            f = QHBoxLayout()
+            et = QLabel(texto)
+            et.setMinimumWidth(92)
+            sl = NoWheelSlider(Qt.Horizontal)
+            sl.setRange(lo, hi)
+            sl.setValue(defecto)
+            sl.default_value = defecto
+            sl.setToolTip(pista)
+            num = QLabel(str(defecto))
+            num.setFixedWidth(42)
+            num.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            sl.valueChanged.connect(
+                lambda val, k=key, n=num: self.on_logo_slider(k, val, n))
+            f.addWidget(et)
+            f.addWidget(sl)
+            f.addWidget(num)
+            cv.addLayout(f)
+            self.logo_sliders[key] = (sl, num)
+        to_sel = QPushButton(icon("mdi6.content-duplicate"),
+                             "Poner igual en las fotos seleccionadas")
+        to_sel.setToolTip(
+            "Copia este logo, con su sitio, tamaño y opacidad, a todas las\n"
+            "fotos que tengas seleccionadas en la tira (Ctrl/Mayús + clic).\n"
+            "Si está pegado a una esquina, en cada foto se pega a la misma\n"
+            "esquina aunque sea vertical u horizontal.")
+        to_sel.clicked.connect(self.logo_to_selection)
+        cv.addWidget(to_sel)
+        v.addWidget(self.logo_controls)
+        self._sync_logo_controls()
+        return box
+
+    def _logo(self):
+        return self.current_edits.get("watermark") or None
+
+    def put_logo(self, elegir=False):
+        if not self.current_path:
+            return
+        ruta = ajustes.get("ultimo_logo")
+        if elegir or not ruta or engine.load_logo(ruta) is None:
+            inicio = str(Path(ruta).parent) if ruta else str(Path.home())
+            ruta, _f = QFileDialog.getOpenFileName(
+                self, "Elegir logo", inicio,
+                "Imágenes (*.png *.jpg *.jpeg *.webp *.tif *.tiff)")
+            if not ruta:
+                return
+            if engine.load_logo(ruta) is None:
+                QMessageBox.warning(self, APP_NAME,
+                                    "No se pudo leer esa imagen.")
+                return
+            ajustes.set("ultimo_logo", ruta)
+        wm = dict(self._logo() or {"size": 0.18, "opacity": 100.0,
+                                   "margin": 0.03, "anchor": [2, 2]})
+        wm["path"] = ruta
+        self._set_logo(wm)
+        self.statusBar().showMessage(
+            "Logo puesto. Elige la esquina, o «Mover a mano» para ponerlo "
+            "donde quieras")
+
+    def remove_logo(self):
+        if self.logo_move_btn.isChecked():
+            self.logo_move_btn.setChecked(False)
+        self._set_logo(None)
+
+    def _set_logo(self, wm, render=True):
+        self.current_edits["watermark"] = wm
+        if self.current_path:
+            self.store.set(self.current_path, self.current_edits)
+        self._sync_logo_controls()
+        if render:
+            self._last_edit_key = "watermark"
+            self._throttle_render()
+
+    def set_logo_anchor(self, anchor):
+        wm = self._logo()
+        if not wm:
+            return
+        self._set_logo(dict(wm, anchor=list(anchor)))
+
+    def toggle_logo_move(self, on):
+        if on and not self._logo():
+            self.logo_move_btn.setChecked(False)
+            return
+        if on:
+            for b in (self.pick_btn, self.a_brush):
+                if b.isChecked():
+                    b.setChecked(False)
+            self.statusBar().showMessage(
+                "Haz clic o arrastra sobre la foto para poner el logo")
+        self.preview.set_logo_mode(on)
+
+    def _on_logo_moved(self, x, y, arrastrando):
+        wm = self._logo()
+        if not wm:
+            return
+        wm = dict(wm, x=x, y=y, anchor=None)
+        self.current_edits["watermark"] = wm
+        self._last_edit_key = "watermark"
+        if arrastrando:
+            self._throttle_render()
+        else:
+            self._set_logo(wm)
+
+    def on_logo_slider(self, key, value, numero):
+        numero.setText(str(value))
+        wm = self._logo()
+        if not wm:
+            return
+        wm = dict(wm)
+        wm[key] = float(value) if key == "opacity" else value / 100.0
+        self.current_edits["watermark"] = wm
+        self._last_edit_key = "watermark"
+        self.mask_save_timer.start()     # guarda al parar de mover
+        self._throttle_render()
+
+    def _sync_logo_controls(self):
+        if not hasattr(self, "logo_controls"):
+            return
+        wm = self._logo()
+        self.logo_controls.setEnabled(bool(wm))
+        ruta = ajustes.get("ultimo_logo")
+        if wm:
+            self.logo_name.setText("Logo: " + Path(wm["path"]).name)
+            self.logo_put_btn.setText("Logo puesto")
+        else:
+            self.logo_name.setText(
+                ("Último logo: " + Path(ruta).name) if ruta
+                else "Aún no has elegido ningún logo")
+            self.logo_put_btn.setText("Poner logo")
+            if self.logo_move_btn.isChecked():
+                self.logo_move_btn.setChecked(False)
+        wm = wm or {}
+        for key, (sl, num) in self.logo_sliders.items():
+            defecto = sl.default_value
+            val = wm.get(key)
+            val = (defecto if val is None else
+                   int(round(val)) if key == "opacity" else int(round(val * 100)))
+            sl.blockSignals(True)
+            sl.setValue(val)
+            sl.blockSignals(False)
+            num.setText(str(val))
+        anchor = tuple(wm.get("anchor") or ()) or None
+        for a, b in self.logo_anchor_btns.items():
+            b.setChecked(a == anchor)
+
+    def logo_to_selection(self):
+        wm = self._logo()
+        items = self.film.selectedItems()
+        if not wm or not items:
+            self.statusBar().showMessage(
+                "Selecciona en la tira las fotos donde quieres el logo")
+            return
+        n = 0
+        for item in items:
+            path = item.data(Qt.UserRole)
+            if path == self.current_path:
+                continue
+            edits = self.store.get(path)
+            edits["watermark"] = dict(wm)
+            self.store.set(path, edits)
+            self._update_film_icon(path)
+            n += 1
+        self.statusBar().showMessage(f"Logo puesto en {n} foto(s) más")
 
     def _build_crop_panel(self):
         panel = QWidget()
@@ -5006,6 +5321,7 @@ class MainWindow(QMainWindow):
 
     def _sync_sliders(self):
         self._sync_wb_mode()
+        self._sync_logo_controls()
         for item in (SLIDERS + PARAM_SLIDERS + PC_SLIDERS + CROP_SLIDERS):
             key = item[0]
             if self._wb_color and key in ("temperature", "tint"):
@@ -5294,10 +5610,18 @@ class MainWindow(QMainWindow):
             for j, c in enumerate(m.get("intersect") or []):
                 if i == select and j == sub:
                     fila = len(self._mask_rows)
-                item = QListWidgetItem(f"      ∩  {self._mask_name(c)}")
-                item.setForeground(QColor(150, 190, 235))
-                item.setToolTip("Componente de intersección: la máscara solo\n"
-                                "deja lo que también está aquí")
+                op = c.get("op", "intersect")
+                signo, color, pista = {
+                    "add": ("+", QColor(140, 220, 150),
+                            "Se SUMA a la máscara"),
+                    "subtract": ("−", QColor(240, 150, 140),
+                                 "Se RESTA de la máscara"),
+                }.get(op, ("∩", QColor(150, 190, 235),
+                           "Intersección: la máscara solo deja lo que\n"
+                           "también está aquí"))
+                item = QListWidgetItem(f"      {signo}  {self._mask_name(c)}")
+                item.setForeground(color)
+                item.setToolTip(pista)
                 self.mask_list.addItem(item)
                 self._mask_rows.append((i, j))
         if fila is not None:
@@ -5448,12 +5772,14 @@ class MainWindow(QMainWindow):
 
     def _cancel_intersect(self):
         self._intersect_target = None
+        self._intersect_op = "intersect"
 
-    def _intersect_with(self, i, que):
+    def _intersect_with(self, i, que, op="intersect"):
         """Menu «Intersectar máscara con»: la siguiente mascara que se cree
         (con su flujo de siempre: dibujar, cuentagotas, esperar a la IA) no
         es nueva, se anade como componente de la mascara `i`."""
         self._intersect_target = i
+        self._intersect_op = op
         if que in ("linear", "radial", "poly"):
             self.start_mask_draw(que)
         elif que == "brush":
@@ -5489,7 +5815,21 @@ class MainWindow(QMainWindow):
             menu.addAction("Duplicar e invertir",
                            lambda: self.duplicate_mask(invertir=True))
             menu.addSeparator()
-            sub = menu.addMenu(icon("mdi6.set-center"), "Intersectar máscara con")
+            for op, ic_op, titulo in (
+                    ("add", "mdi6.plus-circle-outline", "Añadir a la máscara"),
+                    ("subtract", "mdi6.minus-circle-outline",
+                     "Restar de la máscara"),
+                    ("intersect", "mdi6.set-center", "Intersectar máscara con")):
+                self._component_menu(menu.addMenu(icon(ic_op), titulo), i, op)
+        menu.addSeparator()
+        menu.addAction(icon("mdi6.delete-outline"), f"Eliminar «{nombre}»",
+                       self.delete_mask)
+        menu.exec(self.mask_list.mapToGlobal(pos))
+
+    def _component_menu(self, sub, i, op):
+        """Submenu con los tipos de mascara; el elegido se crea como
+        componente `op` (añadir / restar / intersectar) de la mascara `i`."""
+        if sub is not None:
             for fila_menu in (
                     ("Sujeto (IA)", "mdi6.account-outline", "subject"),
                     ("Fondo (IA)", "mdi6.image-outline", "background"),
@@ -5508,14 +5848,11 @@ class MainWindow(QMainWindow):
                     continue
                 texto, ic, que = fila_menu
                 sub.addAction(icon(ic), texto,
-                              lambda q=que: self._intersect_with(i, q))
+                              lambda q=que: self._intersect_with(i, q, op))
             cara = sub.addMenu(icon("mdi6.face-recognition"), "Retrato (IA)")
             for part, label in FACE_PART_NAMES:
-                cara.addAction(label, lambda p=part: self._intersect_with(i, "face:" + p))
-        menu.addSeparator()
-        menu.addAction(icon("mdi6.delete-outline"), f"Eliminar «{nombre}»",
-                       self.delete_mask)
-        menu.exec(self.mask_list.mapToGlobal(pos))
+                cara.addAction(label, lambda p=part: self._intersect_with(
+                    i, "face:" + p, op))
 
     def start_mask_draw(self, kind):
         if not self.current_path:
@@ -5688,15 +6025,21 @@ class MainWindow(QMainWindow):
         masks = self._masks()
         if destino is not None and 0 <= destino < len(masks):
             padre = masks[destino]
+            op, self._intersect_op = self._intersect_op, "intersect"
+            if op != "intersect":
+                mask["op"] = op
             padre.setdefault("intersect", []).append(mask)
             self._save_masks()
             self._refresh_mask_list(select=destino,
                                     sub=len(padre["intersect"]) - 1)
             self._update_mask_overlay()
             self.request_render()
-            self.statusBar().showMessage(
-                f"Intersección: «{self._mask_name(padre)}» ahora solo deja lo "
-                f"que también está en «{self._mask_name(mask)}»")
+            a, b = self._mask_name(padre), self._mask_name(mask)
+            self.statusBar().showMessage({
+                "add": f"«{b}» añadido a «{a}»",
+                "subtract": f"«{b}» restado de «{a}»: esa zona ya no se toca",
+            }.get(op, f"Intersección: «{a}» ahora solo deja lo que también "
+                      f"está en «{b}»"))
             return
         mask.setdefault("adjust", {k: 0.0 for k in engine.MASK_ADJUST_KEYS})
         self._masks().append(mask)
