@@ -91,13 +91,47 @@ def a_foto(lin, codo=CODO_VISTA):
     return _A_FOTO[lin.astype(np.uint32)]
 
 
-def revelar(img, matriz=None, ganancia=1.0):
+# luz (lineal) desde la que `levantar_medios` ya no toca nada. Medido en
+# IMG_3210: con 1,0 las ventanas tambien subian, se metian en el hombro y
+# Luces -100 solo sacaba un gris sin detalle
+BLANCO_MEDIOS = 0.45
+
+
+def levantar_medios(lin, g):
+    """Sube los medios tonos hasta `g` veces SIN mover el blanco: curva
+    y = x*g / (1 + (g-1)*x) sobre la luz de cada pixel (conserva el color).
+    Lo oscuro sube casi `g`, el blanco (1) se queda en 1 y lo que pasa de
+    blanco no se toca. Es la exposicion automatica de los perfiles: subirlo
+    todo por igual metia las ventanas en el hombro y luego Luces ya no podia
+    sacar su detalle (IMG_3210)."""
+    # cuanto sube cada pixel se decide por su canal mas fuerte (mezclado con
+    # la luminancia), no solo por la luminancia: con ella un rojo intenso
+    # vale 0,2 -- "casi negro" -- y se multiplicaba x3, y con el el ruido de
+    # sus canales verde y azul, que en un rojo estan casi vacios: la pared
+    # roja salia llena de granitos (IMG_3210). Lo oscuro de verdad sigue
+    # subiendo igual
+    yl = lin @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    y = 0.5 * yl + 0.5 * lin.max(-1)
+    g = np.float32(g)
+    b = np.float32(BLANCO_MEDIOS)
+    # hasta `b` sube (b se queda en b); de ahi arriba, nada: las luces
+    # quedan exactamente como en el perfil Estandar
+    y2 = np.where(y < b, y * g / (1.0 + (g - 1.0) * np.clip(y, 0.0, b) / b), y)
+    r = (y2 / np.maximum(y, 1e-6)).astype(np.float32)
+    lin *= r[..., None]
+    return lin
+
+
+def revelar(img, matriz=None, ganancia=1.0, medios=1.0):
     """Deshace el hombro de guarda, aplica balance (`matriz` 3x3 en luz
     lineal, de `wb.CameraColor.correction`) y exposicion (`ganancia` en luz:
-    2**EV) y deja la foto con el hombro de vista."""
+    2**EV) y deja la foto con el hombro de vista. `medios`: subida de medios
+    tonos que respeta el blanco (ver `levantar_medios`)."""
     lin = a_luz(img)
     if matriz is not None:
         lin = (lin.reshape(-1, 3) @ np.asarray(matriz, np.float32).T).reshape(img.shape)
     if ganancia != 1.0:
         lin *= np.float32(ganancia)
+    if medios != 1.0:
+        lin = levantar_medios(lin, medios)
     return a_foto(lin, codo_vista(float(np.log2(ganancia))))

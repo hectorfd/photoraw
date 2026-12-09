@@ -214,7 +214,9 @@ def save_result(path, kind, arr, meta=0):
 def _edited_entry(path, edits):
     huella = hashlib.sha1(json.dumps(edits, sort_keys=True, default=str)
                           .encode("utf-8")).hexdigest()[:16]
-    return _entry(path, "ethumb-" + huella, "jpg")
+    # ethumb4: Autentico con exposicion automatica; PNG transparentes
+    # sobre blanco (2026-12-08)
+    return _entry(path, "ethumb12-" + huella, "jpg")
 
 
 def load_edited_thumb(path, edits):
@@ -242,7 +244,7 @@ def thumb_jpeg(path):
     Devuelve None si la foto no se puede leer."""
     # las miniaturas de RAW salen del JPEG incrustado y no cambian; las de
     # JPG/HEIC si, porque ahora se les aplica el perfil de color
-    entry = _entry(path, "thumb2" if loader.is_raw(path) else "thumb2icc", "jpg")
+    entry = _entry(path, "thumb2" if loader.is_raw(path) else "thumb3icc", "jpg")
     if entry is not None and entry.exists():
         try:
             data = entry.read_bytes()

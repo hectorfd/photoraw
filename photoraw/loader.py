@@ -131,6 +131,18 @@ def _load_rgb(path, half_size):
         return lens.correct(tiff16, path)
     with Image.open(path) as im:
         im = ImageOps.exif_transpose(im)
+        # PNG con transparencia (logotipos): debajo de lo transparente el
+        # archivo guarda cualquier cosa (negro, restos de color) y al tirar
+        # la transparencia salia ESO -- un logo con texto gris oscuro
+        # quedaba como contornos sobre negro. Se edita sobre blanco y la
+        # transparencia se recupera al exportar (`load_alpha`)
+        if _tiene_alfa(im):
+            rgba = im.convert("RGBA")
+            fondo = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            icc = im.info.get("icc_profile")
+            im = Image.alpha_composite(fondo, rgba).convert("RGB")
+            if icc:
+                im.info["icc_profile"] = icc
         # Aplicar perfil ICC embebido (como hace Windows). Las fotos de
         # iPhone (HEIC y JPG) vienen en Display P3: sin esto los rojos y
         # verdes salen sobresaturados
@@ -146,6 +158,30 @@ def _load_rgb(path, half_size):
         except Exception:
             pass
         return lens.correct(np.asarray(im.convert("RGB")), path)
+
+
+def _tiene_alfa(im):
+    return (im.mode in ("RGBA", "LA", "PA")
+            or (im.mode == "P" and "transparency" in im.info))
+
+
+def load_alpha(path):
+    """Transparencia del archivo (float32 0..1, a resolucion completa y ya
+    girada como la foto), o None si no tiene. Solo PNG/TIFF/WebP."""
+    path = Path(path)
+    if is_raw(path):
+        return None
+    try:
+        with Image.open(path) as im:
+            if not _tiene_alfa(im):
+                return None
+            im = ImageOps.exif_transpose(im)
+            a = np.asarray(im.convert("RGBA").getchannel("A"))
+    except Exception:
+        return None
+    if a.min() == 255:
+        return None
+    return a.astype(np.float32) / 255.0
 
 
 def _to_float01(rgb):

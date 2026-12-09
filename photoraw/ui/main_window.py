@@ -2,6 +2,7 @@
 import copy
 import json
 import math
+import os
 import sys
 import threading
 from collections import OrderedDict
@@ -30,11 +31,13 @@ import qtawesome as qta
 
 from photoraw import (ai, diskcache, engine, face_parse, faces, generative,
                       hardware, hdr, heal, loader, masks_ai, presets, upscale)
-from photoraw import ajustes, wb
+from photoraw import ajustes, fondo, wb
 from photoraw.edits import EditStore
 from photoraw.ui.curve_widget import CurveWidget, HistogramWidget
 from photoraw.ui.scopes import VectorscopeWidget
 from photoraw.ui.depth_range import DepthRangeWidget
+from photoraw.ui.exportar import ExportDialog
+from photoraw.ui.fondo_dialog import QuitarFondoDialog
 
 APP_NAME = "PhotoRAW"
 
@@ -102,6 +105,7 @@ SLIDER_SECTIONS = [
         ("dehaze",            "Borrar neblina",   -100, 100, 1.0),
         ("tone_map",          "Mapeo tonal",        0, 100, 1.0),
         ("adaptive_contrast", "Contraste adaptativo", 0, 100, 1.0),
+        ("depth_light",       "Profundidad",      -100, 100, 1.0),
     ]),
     (None, [
         ("saturation",  "Saturación",  -100, 100, 1.0),
@@ -234,13 +238,23 @@ MASK_SECTIONS = [
         ("sharp_amount", "Enfoque",          0, 150, 1.0),
         ("blur",         "Desenfoque",       0, 100, 1.0),
     ]),
+    ("Efecto de luz (resplandor y rayos)", [
+        ("@combo", "light_style", "Estilo", LIGHT_OPTIONS),
+        ("light_amount",    "Cantidad",    0, 100, 1.0),
+        ("light_range",     "Rango",    -100, 100, 1.0),
+        ("light_spread",    "Extender", -100, 100, 1.0),
+        ("light_warmth",    "Calidez",  -100, 100, 1.0),
+        ("light_direction", "Dirección", -90, 90, 1.0),
+        ("light_smooth",    "Suavizado", -100, 100, 1.0),
+    ]),
     ("IA", [
         ("ai_denoise",  "Ruido IA",       0, 100, 1.0),
         ("ai_face",     "Rostros IA",     0, 100, 1.0),
     ]),
 ]
 
-MASK_SLIDERS = [row for _title, rows in MASK_SECTIONS for row in rows]
+MASK_SLIDERS = [row for _title, rows in MASK_SECTIONS for row in rows
+                if row[0] != "@combo"]
 
 MASK_TYPE_NAMES = {"linear": "Lineal", "radial": "Radial", "brush": "Pincel",
                    "poly": "Rectángulo", "subject": "Sujeto IA",
@@ -424,6 +438,13 @@ CURVE_CHANNELS = [
     ("curve_lum", "Luminosidad (sin tocar el color)", "#e8c860"),
 ]
 
+# curva de la mascara: los mismos canales que en Revelar (la RGB se guarda
+# con su nombre de siempre, "curve", para no romper mascaras ya hechas)
+MASK_CURVE_CHANNELS = [("curve" if k == "curve_rgb" else k, label, color)
+                       for k, label, color in CURVE_CHANNELS]
+MASK_PARAM_SLIDERS = [(k, label, lo, hi, sc)
+                      for k, label, lo, hi, sc in PARAM_SLIDERS]
+
 # Nombre legible de cada ajuste, para poder ensenar en la ventana de guardado
 # QUE se lleva el preajuste en vez de claves internas
 EDIT_LABELS = {row[0]: row[1]
@@ -574,6 +595,8 @@ class Signals(QObject):
     thumb_ready = Signal(str, QImage)
     edited_thumb_ready = Signal(str, QImage)
     preview_ready = Signal(str, int, QImage, object)
+    # vista Antes | Despues: ruta, clave del encuadre y la foto sin editar
+    before_ready = Signal(str, object, QImage)
     # vista de detalle: ruta, gen, imagen del trozo y (x0, y0, ancho, alto)
     # de la foto completa en la que encaja
     detail_ready = Signal(str, int, QImage, object)
@@ -794,8 +817,12 @@ class RenderJob(QRunnable):
     """
 
     def __init__(self, path, base, edits, gen, signals, denoised=None,
-                 faced=None, ai_masks=None, cache_tag=None, stale=None):
+                 faced=None, ai_masks=None, cache_tag=None, stale=None,
+                 stale_pre=None):
         super().__init__()
+        # `stale_pre()`: lo mismo pero para la parte anterior a las mascaras
+        # (ver `engine.apply_edits(should_stop_pre=...)`)
+        self.stale_pre = stale_pre
         self.path = path
         self.base = base
         self.edits = edits
@@ -819,7 +846,10 @@ class RenderJob(QRunnable):
                 # rend6: curva base fija medida en Camera Raw (ya no copia el JPEG)
                 # rend7: ruido de color 1 de fabrica
                 # rend8: Sombras sin fosforescencia + limpieza de color donde levanta
-                key = "rend17-" + diskcache.result_key(self.base, self.cache_tag)
+                # rend28: marrones rojizos; Autentico con sombras y caras abiertas; aclarado del Autentico que no trata los rojos como oscuros; Borrar neblina sobre la luz (sin tinte); Autentico con rojos limpios; exposicion automatica que respeta luces, contraste y
+                # caida; su mezclador a media resolucion (rapido)
+                # de luz; Luminancia del mezclador ya no aplasta los blancos
+                key = "rend28-" + diskcache.result_key(self.base, self.cache_tag)
                 hit = diskcache.load_result(self.path, key)
                 if hit is not None:
                     out = np.ascontiguousarray(hit[0])
@@ -838,6 +868,7 @@ class RenderJob(QRunnable):
                                      denoised=self.denoised, faced=self.faced,
                                      is_raw=loader.is_raw(self.path),
                                      should_stop=self.stale,
+                                     should_stop_pre=self.stale_pre,
                                      camera=loader.camera_tones(self.path),
                                      wb_color=wb.camera_color(self.path))
             if key:
@@ -849,6 +880,31 @@ class RenderJob(QRunnable):
             # avisa siempre (incluso si algo falla) para que la fila india
             # de renders no se quede atascada
             self.signals.render_done.emit()
+
+
+class BeforeJob(QRunnable):
+    """Revela la foto SIN editar para la vista Antes | Despues: solo con el
+    mismo encuadre (recorte, giro, enderezado) para que las dos mitades
+    coincidan punto por punto."""
+
+    def __init__(self, path, base, edits, key, signals):
+        super().__init__()
+        self.path, self.base, self.edits = path, base, edits
+        self.key, self.signals = key, signals
+
+    def run(self):
+        try:
+            if self.base is None:
+                # foto de referencia: se abre aqui, en el hilo de trabajo
+                self.base = loader.load_preview(self.path)
+            out = engine.apply_edits(self.base, engine.full_edits(self.edits),
+                                     is_raw=loader.is_raw(self.path),
+                                     camera=loader.camera_tones(self.path),
+                                     wb_color=wb.camera_color(self.path))
+            self.signals.before_ready.emit(self.path, self.key,
+                                           np_to_qimage(out))
+        except Exception:
+            pass
 
 
 class DetailJob(QRunnable):
@@ -982,7 +1038,7 @@ class FaceParseJob(AIJob):
         if self.cancelled:
             self.window.on_face_parse_done(str(self.path), None)
             return
-        key = "fpl2-" + diskcache.result_key(self.base)
+        key = "fpl3-" + diskcache.result_key(self.base)
         hit = diskcache.load_result(self.path, key)
         if hit is not None:
             self.window.on_face_parse_done(str(self.path), hit[0])
@@ -1253,6 +1309,7 @@ class PhotoView(QGraphicsView):
 
     zoomChanged = Signal(float)
     strokesChanged = Signal()
+    strokeMoved = Signal()     # el trazo en curso avanzo (velo en vivo)
     colorPicked = Signal(QColor)
     pointPicked = Signal(float, float)   # mismo clic, en 0..1 de la foto
     cropChanged = Signal(list)
@@ -1317,6 +1374,14 @@ class PhotoView(QGraphicsView):
         self._mask_ellipse = self._scene.addEllipse(QRectF(), guide_pen)
         self._mask_ellipse.setZValue(2.5)
         self._mask_ellipse.hide()
+        # ovalo interior: donde la mascara ya actua al 100 %. Entre el y el
+        # de fuera esta el desvanecido; su tirador cambia la dureza
+        hard_pen = QPen(QColor(255, 255, 255, 170))
+        hard_pen.setCosmetic(True)
+        hard_pen.setStyle(Qt.DotLine)
+        self._mask_hard = self._scene.addEllipse(QRectF(), hard_pen)
+        self._mask_hard.setZValue(2.5)
+        self._mask_hard.hide()
         mh_pen = QPen(QColor(20, 20, 20))
         mh_pen.setWidthF(2.0)
         self._mask_poly = self._scene.addPolygon(QPolygonF(), guide_pen)
@@ -1324,10 +1389,15 @@ class PhotoView(QGraphicsView):
         self._mask_poly.hide()
         self._mask_handle_items = {}
         # v0..v7: las esquinas del rectangulo/poligono, que se mueven sueltas
-        for name in ("p0", "p1", "c", "l", "r", "t", "b", "rot",
+        for name in ("p0", "p1", "c", "l", "r", "t", "b", "rot", "hard",
                      "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7"):
-            it = self._scene.addEllipse(QRectF(-7, -7, 14, 14), mh_pen,
-                                        QColor(255, 255, 255))
+            # el de dureza es mas pequeno y gris: no se confunde con los
+            # de estirar
+            r_ = 5 if name == "hard" else 7
+            it = self._scene.addEllipse(
+                QRectF(-r_, -r_, 2 * r_, 2 * r_), mh_pen,
+                QColor(150, 150, 150) if name == "hard"
+                else QColor(255, 255, 255))
             it.setFlag(QGraphicsItem.ItemIgnoresTransformations)
             it.setZValue(2.6)
             it.hide()
@@ -1337,6 +1407,10 @@ class PhotoView(QGraphicsView):
         self._brush_radius = 30.0     # radio en pixeles de la foto
         self._strokes = []            # trazos pendientes, normalizados
         self._current = None
+        # False con los pinceles de mascara: en vez de la tinta roja del
+        # trazo se ensena el velo de la mascara recalculado en vivo (la
+        # tinta era roja tambien al RESTAR y no decia nada)
+        self.stroke_ink = True
         # circulo que muestra el tamano del pincel bajo el cursor
         cursor_pen = QPen(QColor(255, 255, 255, 230))
         cursor_pen.setWidthF(1.5)
@@ -1581,6 +1655,7 @@ class PhotoView(QGraphicsView):
             it.hide()
         self._mask_line.hide()
         self._mask_ellipse.hide()
+        self._mask_hard.hide()
         self._mask_poly.hide()
         if m is None or not self._has_photo:
             return
@@ -1630,6 +1705,19 @@ class PhotoView(QGraphicsView):
                       ("t", (cx + ry * si, cy - ry * co)),
                       ("b", (cx - ry * si, cy + ry * co)),
                       ("rot", (cx + (ry + extra) * si, cy - (ry + extra) * co)))
+            # dureza: ovalo interior a (1 - desvanecido) del tamano; su
+            # tirador va en diagonal, abajo a la derecha, para no pisar
+            # los de estirar
+            f = max(float(m.get("feather", 50.0)) / 100.0, 0.02)
+            k = max(1.0 - f, 0.12)
+            self._mask_hard.setRect(
+                QRectF(-rx * k, -ry * k, 2 * rx * k, 2 * ry * k))
+            self._mask_hard.setPos(cx, cy)
+            self._mask_hard.setRotation(ang)
+            self._mask_hard.show()
+            ex, ey = rx * k * 0.7071, ry * k * 0.7071
+            puntos += (("hard", (cx + ex * co - ey * si,
+                                 cy + ex * si + ey * co)),)
             for name, (px, py) in puntos:
                 self._mask_handle_items[name].setPos(px, py)
                 self._mask_handle_items[name].show()
@@ -1690,6 +1778,12 @@ class PhotoView(QGraphicsView):
                 m["rx"] = max(abs(dx * co + dy * si) / w, 0.02)
             elif k in ("t", "b"):
                 m["ry"] = max(abs(-dx * si + dy * co) / h, 0.02)
+            elif k == "hard":
+                # cuanto mas cerca del borde sueltas, mas dura la mascara
+                u = (dx * co + dy * si) / max(m["rx"] * w, 1e-6)
+                v = (-dx * si + dy * co) / max(m["ry"] * h, 1e-6)
+                nd = math.hypot(u, v)
+                m["feather"] = round(min(max(1.0 - nd, 0.02), 1.0) * 100.0, 1)
             elif k == "rot":
                 a = math.degrees(math.atan2(dx, -dy))
                 # Mayus: de 15 en 15 grados, para dejarla recta facil
@@ -2029,7 +2123,13 @@ class PhotoView(QGraphicsView):
         else:
             painter.drawLine(p1, p2)
         painter.end()
-        self._overlay_item.setPixmap(QPixmap.fromImage(self._overlay))
+        if self.stroke_ink:
+            self._overlay_item.setPixmap(QPixmap.fromImage(self._overlay))
+
+    def live_strokes(self):
+        """Trazos ya soltados + el que estas pintando ahora mismo."""
+        return list(self._strokes) + (
+            [self._current] if self._current is not None else [])
 
     def clear_photo(self, text=""):
         self._has_photo = False
@@ -2107,6 +2207,7 @@ class PhotoView(QGraphicsView):
                 norm_r = self._brush_radius / max(w, h)
                 self._current = [norm_r, [[pos.x() / w, pos.y() / h]]]
                 self._draw_segment(pos, pos)
+                self.strokeMoved.emit()
             return
         super().mousePressEvent(event)
 
@@ -2139,6 +2240,7 @@ class PhotoView(QGraphicsView):
                 and not self._brush_mode and self._mask_draw is None):
             hit = self._mask_handle_hit(event.position().toPoint())
             self.setCursor(Qt.CrossCursor if hit == "rot"
+                           else Qt.SizeFDiagCursor if hit == "hard"
                            else Qt.SizeAllCursor if hit else Qt.ArrowCursor)
         if self._crop_mode and self._has_photo:
             if self._crop_drag is not None:
@@ -2155,6 +2257,7 @@ class PhotoView(QGraphicsView):
             last = self._current[1][-1]
             self._draw_segment(QPointF(last[0] * w, last[1] * h), pos)
             self._current[1].append([pos.x() / w, pos.y() / h])
+            self.strokeMoved.emit()
             return
         super().mouseMoveEvent(event)
 
@@ -2208,6 +2311,66 @@ class PhotoView(QGraphicsView):
         super().resizeEvent(event)
         if self._fit:
             self._refit()
+
+
+class BeforeView(PhotoView):
+    """La mitad «Antes»: no se edita en ella. Unida (`linked`), la rueda y
+    el doble clic se pasan a la mitad editada y esta copia su zoom y su
+    encuadre; suelta, tiene su propio zoom y se arrastra por su cuenta."""
+
+    def __init__(self, twin):
+        super().__init__()
+        self.twin = twin
+        self.linked = True
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+    def wheelEvent(self, event):
+        if self.linked:
+            self.twin.wheelEvent(event)
+        else:
+            super().wheelEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self.linked:
+            self.twin.mouseDoubleClickEvent(event)
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def mousePressEvent(self, event):
+        if self.linked:
+            event.ignore()
+        else:
+            QGraphicsView.mousePressEvent(self, event)
+
+    def mouseMoveEvent(self, event):
+        if self.linked:
+            event.ignore()
+        else:
+            QGraphicsView.mouseMoveEvent(self, event)
+
+    def mouseReleaseEvent(self, event):
+        if self.linked:
+            event.ignore()
+        else:
+            QGraphicsView.mouseReleaseEvent(self, event)
+
+    def resizeEvent(self, event):
+        QGraphicsView.resizeEvent(self, event)
+        if self._fit:
+            self._refit()
+
+
+def _rotulo(parent, texto):
+    """Etiqueta «ANTES» / «DESPUES» en la esquina del visor."""
+    lab = QLabel(texto, parent)
+    lab.setStyleSheet("background: rgba(0,0,0,150); color: #fff;"
+                      " font-weight: bold; padding: 3px 8px;"
+                      " border-radius: 3px;")
+    lab.move(10, 10)
+    lab.adjustSize()
+    lab.hide()
+    return lab
 
 
 class MainWindow(QMainWindow):
@@ -2327,7 +2490,7 @@ class MainWindow(QMainWindow):
         self.final_timer = QTimer(self)
         self.final_timer.setSingleShot(True)
         self.final_timer.setInterval(450)
-        self.final_timer.timeout.connect(lambda: self.request_render(final=True))
+        self.final_timer.timeout.connect(self._final_render)
 
         # los modelos de IA se quedan cargados en la GPU para no recargarlos
         # a cada uso; si pasas un buen rato sin IA, se devuelven solos (en
@@ -2394,6 +2557,13 @@ class MainWindow(QMainWindow):
         self.preview.verticalScrollBar().valueChanged.connect(
             lambda _v: self._touch_detail())
         self.preview.strokesChanged.connect(self.on_strokes_changed)
+        self.preview.strokeMoved.connect(self.on_stroke_moved)
+        # velo en vivo mientras pintas una mascara: a ritmo fijo, no en
+        # cada movimiento del raton
+        self.live_veil_timer = QTimer(self)
+        self.live_veil_timer.setSingleShot(True)
+        self.live_veil_timer.setInterval(40)
+        self.live_veil_timer.timeout.connect(self._live_mask_veil)
         self.preview.colorPicked.connect(self.on_color_picked)
         self.preview.pointPicked.connect(self.on_point_picked)
         self.preview.cropChanged.connect(self.on_crop_changed)
@@ -2445,6 +2615,11 @@ class MainWindow(QMainWindow):
             "Contraste adaptativo: da volumen donde la foto está plana\n"
             "(una fachada, un cielo nublado, niebla) y deja en paz lo que\n"
             "ya tiene contraste. 30-50 = efecto natural.")
+        self.sliders["depth_light"].setToolTip(
+            "Profundidad: la luz cae hacia los bordes y el primer plano y se\n"
+            "queda en el centro de la escena, como en Evoto. Da vida a interiores\n"
+            "y grupos. Las ventanas y luces fuertes se protegen.\n"
+            "Negativo: aclara los bordes. 20-50 = efecto natural.")
         reset_btn = QPushButton(icon("mdi6.restore"), "Restablecer ajustes")
         reset_btn.clicked.connect(self.reset_edits)
         adjust_box.layout().addWidget(reset_btn)
@@ -2700,7 +2875,39 @@ class MainWindow(QMainWindow):
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(film_container)
-        splitter.addWidget(self.preview)
+        # Antes | Despues (tecla Y, como en Lightroom): a la izquierda la
+        # foto sin editar, a la derecha la que editas, con el mismo zoom
+        self.before_view = BeforeView(self.preview)
+        self.before_view.hide()
+        self._before = None          # (ruta, clave de encuadre) ya revelada
+        self._before_pedido = None
+        self._lab_antes = _rotulo(self.before_view, "ANTES")
+        self._lab_despues = _rotulo(self.preview, "DESPUÉS")
+        self.signals.before_ready.connect(self.on_before_ready)
+        self.preview.zoomChanged.connect(lambda _s: self._sync_before())
+        self.preview.horizontalScrollBar().valueChanged.connect(
+            lambda _v: self._sync_before())
+        self.preview.verticalScrollBar().valueChanged.connect(
+            lambda _v: self._sync_before())
+        self._ab_ref = None          # ruta de la foto de referencia, si hay
+        self._ab_swap = False        # True: la edicion a la izquierda
+        self.ab_split = QSplitter(Qt.Horizontal)
+        self.ab_split.setHandleWidth(7)
+        self.ab_split.setChildrenCollapsible(False)
+        self.ab_split.setStyleSheet(
+            "QSplitter::handle { background: #555; }"
+            "QSplitter::handle:hover { background: #4a9ae8; }")
+        self.ab_split.addWidget(self.before_view)
+        self.ab_split.addWidget(self.preview)
+        self.ab_bar = self._build_ab_bar()
+        self.ab_bar.hide()
+        visor = QWidget()
+        vl = QVBoxLayout(visor)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(2)
+        vl.addWidget(self.ab_bar)
+        vl.addWidget(self.ab_split, 1)
+        splitter.addWidget(visor)
         splitter.addWidget(self.preset_drawer)
         splitter.addWidget(side)
         splitter.setStretchFactor(0, 0)
@@ -3193,6 +3400,36 @@ class MainWindow(QMainWindow):
         self.mask_list.setToolTip("Clic derecho: invertir, duplicar, eliminar\n"
                                   "o intersectar con otra máscara")
         v.addWidget(self.mask_list)
+        self.mask_list.itemDoubleClicked.connect(lambda _it: self.rename_mask())
+        # combinar con otra forma, como en Lightroom: la mascara elegida
+        # recibe un componente que suma, resta o intersecta
+        comb = QHBoxLayout()
+        comb.setSpacing(4)
+        for op, ic_op, texto, pista in (
+                ("add", "mdi6.plus-circle-outline", "Añadir",
+                 "Suma otra zona a la máscara elegida\n"
+                 "(por ejemplo, un segundo radial en otra cara)."),
+                ("subtract", "mdi6.minus-circle-outline", "Restar",
+                 "Quita una zona de la máscara elegida. Ejemplo: elige tu\n"
+                 "radial, Restar → Degradado lineal, y arrastra: el lineal\n"
+                 "corta el radial."),
+                ("intersect", "mdi6.set-center", "Intersectar",
+                 "La máscara solo deja lo que también está en la nueva\n"
+                 "forma. Ejemplo: Cielo ∩ lineal = solo la parte alta del cielo.")):
+            b = QPushButton(icon(ic_op), texto)
+            b.setToolTip(pista)
+            menu = QMenu(b)
+            menu.aboutToShow.connect(
+                lambda m=menu, o=op: self._fill_combine_menu(m, o))
+            b.setMenu(menu)
+            comb.addWidget(b)
+        v.addLayout(comb)
+        # justo debajo de la lista: borrar la que acabas de elegir sin
+        # bajar hasta el final del panel
+        b_del = QPushButton(icon("mdi6.delete-outline"), "Eliminar máscara")
+        b_del.setToolTip("Elimina la máscara (o el componente) seleccionada")
+        b_del.clicked.connect(self.delete_mask)
+        v.addWidget(b_del)
 
         # controles de las mascaras de rango (solo se ven con una elegida)
         self.range_box = QWidget()
@@ -3328,6 +3565,7 @@ class MainWindow(QMainWindow):
 
         self.mask_sliders = {}
         self.mask_value_labels = {}
+        self.mask_combos = {}
         for i, (title, rows) in enumerate(MASK_SECTIONS):
             if i:
                 line = QFrame()
@@ -3341,7 +3579,21 @@ class MainWindow(QMainWindow):
             v.addWidget(sec)
             grid = QGridLayout()
             grid.setVerticalSpacing(8)
-            for row, (key, label, lo, hi, scale) in enumerate(rows):
+            for row, item in enumerate(rows):
+                if item[0] == "@combo":   # desplegable (estilo de luz)
+                    _tag, key, label, options = item
+                    lab = QLabel(label)
+                    lab.setMinimumWidth(92)
+                    combo = NoWheelCombo()
+                    for texto, _valor in options:
+                        combo.addItem(texto)
+                    combo.currentIndexChanged.connect(
+                        lambda i, k=key, o=options: self.on_mask_combo(k, o, i))
+                    grid.addWidget(lab, row, 0)
+                    grid.addWidget(combo, row, 1, 1, 2)
+                    self.mask_combos[key] = (combo, options)
+                    continue
+                key, label, lo, hi, scale = item
                 lab = QLabel(label)
                 lab.setMinimumWidth(92)
                 slider = NoWheelSlider(Qt.Horizontal)
@@ -3366,6 +3618,21 @@ class MainWindow(QMainWindow):
                             ["#3d6fd0", "#93a0b0", "#e8b23a"])
         set_slider_gradient(self.mask_sliders["tint"],
                             ["#4fb054", "#a8a2a8", "#c855c0"])
+        self.mask_sliders["light_amount"].setToolTip(
+            "La luz nace de las zonas claras de la foto (un claro\n"
+            "entre árboles, una ventana), pero solo se ve dentro\n"
+            "de la máscara: pinta con ella por dónde pasa la luz.")
+        self.mask_sliders["light_range"].setToolTip(
+            "Cuánto de lo claro emite luz (0 = normal).\n"
+            "Más bajo = solo lo más brillante.")
+        self.mask_sliders["light_spread"].setToolTip(
+            "Hasta dónde llega la luz o lo largos que son los rayos\n"
+            "(0 = normal)")
+        self.mask_sliders["light_direction"].setToolTip(
+            "Hacia dónde caen los rayos (solo en «Rayos de luz»).\n"
+            "0 = vertical hacia abajo.")
+        set_slider_gradient(self.mask_sliders["light_warmth"],
+                            ["#3d6fd0", "#93a0b0", "#e8b23a"])
         self.mask_sliders["ai_denoise"].setToolTip(
             "Reducción de ruido IA solo en la zona de la máscara.\n"
             "La primera vez en cada foto la IA tarda unos segundos.")
@@ -3380,6 +3647,16 @@ class MainWindow(QMainWindow):
         sec_c = QLabel("CURVA DE TONOS")
         sec_c.setStyleSheet("color: #8a8a8a; font-size: 11px; font-weight: bold;")
         v.addWidget(sec_c)
+        self.mask_curve_channel = NoWheelCombo()
+        for _key, label, _color in MASK_CURVE_CHANNELS:
+            self.mask_curve_channel.addItem(label)
+        self.mask_curve_channel.setToolTip(
+            "RGB: contraste clásico (una S también sube el color).\n"
+            "Rojo / Verde / Azul: corrigen un tinte, canal por canal.\n"
+            "Luminosidad: cambia la luz y deja el color como está.")
+        self.mask_curve_channel.currentIndexChanged.connect(
+            lambda _i: self._sync_mask_curve())
+        v.addWidget(self.mask_curve_channel)
         self.mask_curve = CurveWidget()
         self.mask_curve.setToolTip(
             "Curva de tonos solo dentro de la máscara.\n"
@@ -3387,10 +3664,73 @@ class MainWindow(QMainWindow):
             "Se aplica después de los deslizadores de arriba.")
         self.mask_curve.curveChanged.connect(self.on_mask_curve_changed)
         v.addWidget(self.mask_curve)
-        b_curve_reset = QPushButton(icon("mdi6.restore"), "Restablecer curva")
-        b_curve_reset.setToolTip("Deja la curva recta, sin efecto")
+        b_curve_reset = QPushButton(icon("mdi6.restore"),
+                                    "Restablecer curva del canal")
+        b_curve_reset.setToolTip("Deja recta la curva del canal elegido")
         b_curve_reset.clicked.connect(self.reset_mask_curve)
         v.addWidget(b_curve_reset)
+        grid_p = QGridLayout()
+        grid_p.setVerticalSpacing(8)
+        self._mask_slider_rows(grid_p, MASK_PARAM_SLIDERS)
+        v.addLayout(grid_p)
+
+        line_m = QFrame()
+        line_m.setFrameShape(QFrame.HLine)
+        line_m.setStyleSheet("color: #3a3a3a; background: #3a3a3a; max-height: 1px;")
+        v.addWidget(line_m)
+        sec_m = QLabel("MEZCLADOR DE COLOR")
+        sec_m.setStyleSheet("color: #8a8a8a; font-size: 11px; font-weight: bold;")
+        v.addWidget(sec_m)
+        band_row = QHBoxLayout()
+        band_row.setSpacing(4)
+        self.mask_band_buttons = {}
+        for key, label, color in HSL_BAND_INFO:
+            btn = QPushButton()
+            btn.setCheckable(True)
+            btn.setFixedSize(26, 20)
+            btn.setToolTip(label)
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {color}; border: 1px solid #222;"
+                f" border-radius: 3px; padding: 0; color: #000;"
+                f" font-weight: bold; font-size: 13px; }}"
+                f"QPushButton:checked {{ border: 2px solid #ffffff; }}")
+            btn.clicked.connect(
+                lambda _c=False, k=key: self.on_mask_band_selected(k))
+            band_row.addWidget(btn)
+            self.mask_band_buttons[key] = btn
+        band_row.addStretch()
+        v.addLayout(band_row)
+        self.mask_band = "red"
+        self.mask_band_buttons["red"].setChecked(True)
+        grid_h = QGridLayout()
+        grid_h.setVerticalSpacing(8)
+        self.mask_hsl_sliders = {}
+        self.mask_hsl_labels = {}
+        for row, (comp, label) in enumerate(
+                [("h", "Matiz"), ("s", "Saturación"), ("l", "Luminancia")]):
+            lab = QLabel(label)
+            lab.setMinimumWidth(92)
+            slider = NoWheelSlider(Qt.Horizontal)
+            slider.setRange(-100, 100)
+            slider.default_value = 0
+            val = QLabel("0")
+            val.setFixedWidth(42)
+            val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            slider.valueChanged.connect(
+                lambda value, c=comp: self.on_mask_hsl(c, value))
+            slider.sliderPressed.connect(self._suspend_mask_overlay)
+            slider.sliderReleased.connect(self._resume_mask_overlay)
+            grid_h.addWidget(lab, row, 0)
+            grid_h.addWidget(slider, row, 1)
+            grid_h.addWidget(val, row, 2)
+            self.mask_hsl_sliders[comp] = slider
+            self.mask_hsl_labels[comp] = val
+        v.addLayout(grid_h)
+        b_mix_reset = QPushButton(icon("mdi6.restore"), "Restablecer mezclador")
+        b_mix_reset.setToolTip("Pone a 0 los ocho colores de esta máscara")
+        b_mix_reset.clicked.connect(self.reset_mask_hsl)
+        v.addWidget(b_mix_reset)
+        self._update_mask_hsl_gradients()
 
         b_erase = QPushButton(icon("mdi6.creation"), "Borrar con IA (rellenar fondo)")
         b_erase.setToolTip(
@@ -3401,10 +3741,6 @@ class MainWindow(QMainWindow):
         v.addWidget(b_erase)
         # el generativo es lo unico impensable sin GPU: en CPU son horas
         self._solo_gpu.append(b_erase)
-
-        b_del = QPushButton(icon("mdi6.delete-outline"), "Eliminar máscara")
-        b_del.clicked.connect(self.delete_mask)
-        v.addWidget(b_del)
 
         hint = QLabel("La zona en rojo es donde actúa la máscara seleccionada. "
                       "Los ajustes de arriba solo afectan a esa zona.")
@@ -3436,12 +3772,26 @@ class MainWindow(QMainWindow):
             btn.setToolTip(label)
             btn.setStyleSheet(
                 f"QPushButton {{ background: {color}; border: 1px solid #222;"
-                f" border-radius: 3px; padding: 0; }}"
+                f" border-radius: 3px; padding: 0; color: #000;"
+                f" font-weight: bold; font-size: 13px; }}"
                 f"QPushButton:checked {{ border: 2px solid #ffffff; }}")
             btn.clicked.connect(lambda _c=False, k=key: self.on_band_selected(k))
             band_row.addWidget(btn)
             self.band_buttons[key] = btn
         band_row.addStretch()
+        # aviso de colores que se pasan: marca en la foto donde
+        self.color_clip_btn = QPushButton(icon("mdi6.alert-outline"), "")
+        self.color_clip_btn.setCheckable(True)
+        self.color_clip_btn.setFixedWidth(34)
+        self.color_clip_btn.setToolTip(
+            "Ver en la foto los colores que se pasan (en amarillo):\n"
+            "zonas de color intenso que han perdido su textura y se\n"
+            "ven como una mancha lisa. Los colores con «!» arriba son\n"
+            "los que se pasan: baja su Saturación o su Luminancia.")
+        self.color_clip_btn.toggled.connect(
+            lambda _on: self._update_clip_overlay())
+        band_row.addWidget(self.color_clip_btn)
+        self._color_clip = ({}, None)
         self.mix_target_btn = QPushButton(icon("mdi6.target"), "")
         self.mix_target_btn.setCheckable(True)
         self.mix_target_btn.setFixedWidth(34)
@@ -3626,10 +3976,18 @@ class MainWindow(QMainWindow):
         a_open.triggered.connect(self.open_folder)
         tb.addAction(a_open)
 
-        a_export = QAction(icon("mdi6.export-variant"), "Exportar JPEG", self)
+        a_export = QAction(icon("mdi6.export-variant"), "Exportar…", self)
         a_export.setShortcut(QKeySequence("Ctrl+E"))
         a_export.triggered.connect(self.export_selected)
         tb.addAction(a_export)
+
+        a_fondo = QAction(icon("mdi6.auto-fix"), "Quitar fondo…", self)
+        a_fondo.setShortcut(QKeySequence("Ctrl+Shift+B"))
+        a_fondo.setToolTip(
+            "Quitar fondo (Ctrl+Shift+B): varita mágica, color liso o IA.\n"
+            "Se guarda en la foto y sale en PNG transparente al exportar.")
+        a_fondo.triggered.connect(self.quitar_fondo)
+        tb.addAction(a_fondo)
 
         a_hdr = QAction(icon("mdi6.hdr"), "Fusionar HDR", self)
         a_hdr.setShortcut(QKeySequence("Ctrl+H"))
@@ -3665,6 +4023,17 @@ class MainWindow(QMainWindow):
             "Atajo: O. Vuelve a pulsarlo (o mueve un ajuste) para ver tu edición.")
         self.a_original.toggled.connect(self.toggle_original)
         tb.addAction(self.a_original)
+
+        self.a_compare = QAction(icon("mdi6.compare-horizontal"),
+                                 "Antes | Después", self)
+        self.a_compare.setCheckable(True)
+        self.a_compare.setShortcut(QKeySequence("Y"))
+        self.a_compare.setToolTip(
+            "Antes | Después lado a lado, como en Lightroom (atajo: Y).\n"
+            "Izquierda: la foto sin editar. Derecha: tu edición, que sigues\n"
+            "ajustando. El zoom y el desplazamiento van juntos.")
+        self.a_compare.toggled.connect(self.toggle_compare)
+        tb.addAction(self.a_compare)
 
         a_restore = QAction(icon("mdi6.backup-restore"), "Restaurar foto", self)
         a_restore.setToolTip(
@@ -4128,7 +4497,7 @@ class MainWindow(QMainWindow):
             fac = self._small(path, "face", fac) if fac is not None else None
             if getattr(self, "_last_edit_key", None) not in self.DETAIL_KEYS:
                 edits["_draft_skip_detail"] = True
-            self.final_timer.start()
+            self.final_timer.start(450)
         else:
             self.final_timer.stop()
 
@@ -4149,10 +4518,19 @@ class MainWindow(QMainWindow):
             self._cacheable_fp = (path, tag, base, den, fac, masks)
             self._cacheable_gen = self.gen
 
-        self._start_render(RenderJob(path, base, edits, self.gen, self.signals,
-                                     denoised=den, faced=fac, ai_masks=masks,
-                                     cache_tag=tag,
-                                     stale=self._stale_check(self.gen)))
+        # huella de lo que va ANTES de las mascaras: si el siguiente revelado
+        # comparte esa parte (solo cambias una mascara), esta no se corta
+        firma = (id(base), json.dumps(
+            {k: v for k, v in edits.items() if k != "masks"},
+            sort_keys=True, default=str))
+        self._pre_firma = firma
+        gen = self.gen
+        self._start_render(RenderJob(
+            path, base, edits, gen, self.signals,
+            denoised=den, faced=fac, ai_masks=masks, cache_tag=tag,
+            stale=self._stale_check(gen),
+            stale_pre=lambda: (self.gen != gen
+                               and self._pre_firma != firma)))
 
     def _stale_check(self, gen):
         """Testigo para el hilo de revelado: True cuando ya has pedido otro.
@@ -4267,6 +4645,17 @@ class MainWindow(QMainWindow):
         if self.detail_pending:
             self.detail_pending = False
             self.detail_timer.start()
+
+    def _final_render(self):
+        """La pasada de calidad, cuando dejas de mover. Si la vista previa
+        rapida aun esta en marcha, se espera a que termine: antes la de
+        calidad la cortaba, y al soltar el pincel no se veia NADA hasta que
+        acababa la de calidad (2-4 s con muchos ajustes)."""
+        if self._render_busy:
+            self.final_timer.start(120)
+            return
+        self.final_timer.setInterval(450)
+        self.request_render(final=True)
 
     def _start_render(self, job):
         """Fila india: si ya hay un render en marcha, este espera su turno.
@@ -4530,6 +4919,41 @@ class MainWindow(QMainWindow):
         return (self.mask_brush_hard.value() / 100.0,
                 self.mask_brush_flow.value() / 100.0)
 
+    def on_stroke_moved(self):
+        if ((self.mask_refine_sign or self.mask_brush_on)
+                and not self.live_veil_timer.isActive()):
+            self.live_veil_timer.start()
+
+    def _live_mask_veil(self):
+        """Mientras pintas Añadir/Restar o el pincel de mascara: el velo
+        rojo se recalcula con el trazo que llevas, para ver EN EL MOMENTO
+        que zona entra o sale (antes no se veia nada hasta soltar y esperar
+        al revelado). Se ensena aunque «Ver mascara en rojo» este apagado;
+        al soltar vuelve a lo que diga la casilla."""
+        if not self.preview.has_strokes() and self.preview._current is None:
+            return
+        feel = self._brush_feel()
+        if self.mask_refine_sign:
+            m = self._mask_owner()
+            if m is None:
+                return
+            nuevos = [[r, pts, self.mask_refine_sign, *feel]
+                      for r, pts in self.preview.live_strokes()]
+            m = dict(m, refine=list(m.get("refine") or []) + nuevos)
+        elif self.mask_brush_on:
+            sign = -1 if self.mask_brush_erase.isChecked() else 1
+            nuevos = [[r, pts, sign, *feel]
+                      for r, pts in self.preview.live_strokes()]
+            m = self._current_mask()
+            if (m is None or m.get("type") != "brush"
+                    or self._intersect_target is not None):
+                m = {"type": "brush", "strokes": nuevos}
+            else:
+                m = dict(m, strokes=list(m.get("strokes") or []) + nuevos)
+        else:
+            return
+        self._show_mask_overlay(m, force=True)
+
     def on_strokes_changed(self):
         """Al soltar el raton: trazo de mascara o borrado del corrector."""
         if not self.preview.has_strokes():
@@ -4545,6 +4969,7 @@ class MainWindow(QMainWindow):
                 return
             m["refine"] = list(m.get("refine") or []) + strokes
             self._save_masks()
+            self._veil_hold = True   # el velo sigue hasta que llegue la foto
             self._update_mask_overlay()
             self.request_render()
             return
@@ -4559,6 +4984,7 @@ class MainWindow(QMainWindow):
                 m = self._current_mask()
             m["strokes"] = list(m.get("strokes") or []) + strokes
             self._save_masks()
+            self._veil_hold = True
             self._update_mask_overlay()
             self.request_render()
             return
@@ -5053,12 +5479,36 @@ class MainWindow(QMainWindow):
         self.histogram.set_marker(None)
         self.vectorscope.set_hover(None)
 
+    def _update_color_clip(self, arr):
+        """Marca con «!» los colores del mezclador que se estan pasando."""
+        a = arr[..., :3]
+        if a.dtype != np.uint8:
+            a = (np.clip(a, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+        informe, mapa = engine.color_clip(a)
+        self._color_clip = (informe, mapa)
+        avisos = engine.color_clip_warns(informe)
+        for key, label, _color in HSL_BAND_INFO:
+            btn = self.band_buttons[key]
+            if key in avisos:
+                pz, _pf = avisos[key]
+                btn.setText("!")
+                btn.setToolTip(
+                    f"{label}: SE ESTÁ PASANDO\n"
+                    f"El {pz:.0f} % de lo que es {label.lower()} en la foto ha "
+                    f"perdido su textura\n(se ve como una mancha lisa).\n"
+                    f"Baja su Saturación o su Luminancia. Con ⚠ ves dónde.")
+            else:
+                btn.setText("")
+                btn.setToolTip(label)
+
     def _update_clip_overlay(self):
         """Marca en la foto lo recortado: azul lo que se va a negro puro,
         rojo lo quemado (algun canal al tope), como la J de Lightroom."""
         arr = self._hist_arr
         on = self.histogram.clip_on
-        if arr is None or not (on["low"] or on["high"]):
+        ver_color = (self.color_clip_btn.isChecked()
+                     and self._color_clip[1] is not None)
+        if arr is None or not (on["low"] or on["high"] or ver_color):
             self.preview.set_clip_overlay(None)
             return
         a = arr[..., :3]
@@ -5075,6 +5525,10 @@ class MainWindow(QMainWindow):
         if on["high"]:
             bgra[a.max(-1) == 255] = (40, 40, 255, 70)
             bgra[a.min(-1) == 255] = (40, 40, 255, 255)
+        if ver_color:
+            mapa = cv2.resize(self._color_clip[1].astype(np.uint8), (w, h),
+                              interpolation=cv2.INTER_NEAREST).astype(bool)
+            bgra[mapa] = (0, 230, 255, 255)   # amarillo
         # QImage con alfa sin premultiplicar
         self._clip_buf = np.ascontiguousarray(bgra)
         self._clip_buf = np.ascontiguousarray(bgra)
@@ -5091,12 +5545,16 @@ class MainWindow(QMainWindow):
                 self._store_render(path, image, arr)
             self.preview.set_photo(QPixmap.fromImage(image), fit=self.fit_next)
             self.fit_next = False
+            if self.a_compare.isChecked():
+                self._request_before()
+                self._sync_before()
             # el revelado es nuevo: si estabas mirando de cerca, hay que
             # rehacer tambien el trozo a resolucion completa
             self._touch_detail()
             if arr is not None:
                 self.histogram.set_image(arr)
                 self._hist_arr = arr
+                self._update_color_clip(arr)
                 if self.vectorscope.isVisible():
                     self.vectorscope.set_image(arr)
                 self._update_clip_overlay()
@@ -5109,6 +5567,8 @@ class MainWindow(QMainWindow):
                 # se guarda como miniatura del revelado; _update_film_icon
                 # decide si toca ensenarla o dejar la de la camara
                 self._update_film_icon(path, image, rendered=True)
+            # ya se ve la foto con el trazo aplicado: el velo de apoyo se va
+            self._veil_hold = False
             if self.panel_stack.currentIndex() == 2:
                 self._throttle_overlay()
 
@@ -5412,6 +5872,11 @@ class MainWindow(QMainWindow):
         if on:
             if self.a_brush.isChecked():
                 self.a_brush.setChecked(False)
+            # el pincel de mascara y el de refinar tambien pintan con clic:
+            # si siguieran encendidos, no se sabria quien atiende el clic
+            self._uncheck_refine()
+            if self.mask_brush_btn.isChecked():
+                self.mask_brush_btn.setChecked(False)
             for otro in botones:
                 if otro is not btn and otro.isChecked():
                     otro.setChecked(False)
@@ -5583,6 +6048,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _mask_name(m):
+        if m.get("name"):
+            return m["name"]        # el nombre que le puso el fotografo
         if m.get("type") == "face_part":
             return FACE_PART_LABELS.get(m.get("part"), "Retrato")
         return MASK_TYPE_NAMES.get(m.get("type"), "Máscara")
@@ -5629,6 +6096,28 @@ class MainWindow(QMainWindow):
         self.mask_list.blockSignals(False)
         self._sync_mask_controls()
 
+    def _mask_slider_rows(self, grid, rows):
+        """Filas de deslizadores de mascara (guardan en `adjust`)."""
+        for row, (key, label, lo, hi, scale) in enumerate(rows):
+            lab = QLabel(label)
+            lab.setMinimumWidth(92)
+            slider = NoWheelSlider(Qt.Horizontal)
+            slider.setRange(lo, hi)
+            slider.default_value = 0
+            val = QLabel("0")
+            val.setFixedWidth(42)
+            val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            slider.valueChanged.connect(
+                lambda value, k=key, s=scale, wdg=val:
+                self.on_mask_slider(k, value, s, wdg))
+            slider.sliderPressed.connect(self._suspend_mask_overlay)
+            slider.sliderReleased.connect(self._resume_mask_overlay)
+            grid.addWidget(lab, row, 0)
+            grid.addWidget(slider, row, 1)
+            grid.addWidget(val, row, 2)
+            self.mask_sliders[key] = slider
+            self.mask_value_labels[key] = val
+
     def _sync_mask_controls(self):
         m = self._current_mask()
         adjust = (self._mask_owner() or {}).get("adjust") or {}
@@ -5640,6 +6129,13 @@ class MainWindow(QMainWindow):
             slider.blockSignals(False)
             self.mask_value_labels[key].setText(
                 f"{v:.2f}".rstrip("0").rstrip(".") if scale != 1.0 else str(int(v)))
+        for key, (combo, options) in self.mask_combos.items():
+            valores = [v for _t, v in options]
+            actual = adjust.get(key) or valores[0]
+            combo.blockSignals(True)
+            combo.setCurrentIndex(
+                valores.index(actual) if actual in valores else 0)
+            combo.blockSignals(False)
         self.mask_invert.blockSignals(True)
         self.mask_invert.setChecked(bool((m or {}).get("invert")))
         self.mask_invert.blockSignals(False)
@@ -5653,11 +6149,16 @@ class MainWindow(QMainWindow):
         # la curva es de cada mascara: al cambiar de una a otra hay que
         # ensenar la suya, y sin disparar la senal (si no, seleccionar una
         # mascara le escribiria encima la curva de la anterior)
-        self.mask_curve.blockSignals(True)
-        self.mask_curve.set_curve(
-            adjust.get(engine.MASK_CURVE_KEY) or engine.DEFAULT_CURVE)
-        self.mask_curve.blockSignals(False)
+        self._sync_mask_curve()
         self.mask_curve.setEnabled(m is not None)
+        for key, _label, _lo, _hi, scale in MASK_PARAM_SLIDERS:
+            slider = self.mask_sliders[key]
+            slider.blockSignals(True)
+            v = adjust.get(key, 0.0)
+            slider.setValue(int(round(v * scale)))
+            slider.blockSignals(False)
+            self.mask_value_labels[key].setText(str(int(v)))
+        self._sync_mask_hsl()
 
     def on_mask_selected(self, _row):
         self._intersect_target = None
@@ -5674,8 +6175,19 @@ class MainWindow(QMainWindow):
         val_label.setText(
             f"{real:.2f}".rstrip("0").rstrip(".") if scale != 1.0 else str(int(real)))
         self._last_edit_key = "mask"
+        if key.startswith("p_"):
+            self._sync_mask_curve()
         if key in engine.MASK_AI_KEYS and real > 0:
             self._ensure_mask_ai(key)
+        self.mask_save_timer.start()
+        self._throttle_render()
+
+    def on_mask_combo(self, key, options, index):
+        m = self._mask_owner()
+        if m is None or index < 0:
+            return
+        m.setdefault("adjust", {})[key] = options[index][1]
+        self._last_edit_key = "mask"
         self.mask_save_timer.start()
         self._throttle_render()
 
@@ -5714,16 +6226,92 @@ class MainWindow(QMainWindow):
         m = self._mask_owner()
         if m is None:
             return
-        m.setdefault("adjust", {})[engine.MASK_CURVE_KEY] = points
+        m.setdefault("adjust", {})[self._mask_curve_key()] = points
         self._save_masks()
         self._throttle_render()
+
+    def _mask_curve_key(self):
+        return MASK_CURVE_CHANNELS[self.mask_curve_channel.currentIndex()][0]
+
+    def _sync_mask_curve(self):
+        """Ensena la curva del canal elegido de la mascara elegida, sin
+        disparar la senal (si no, le escribiria encima la de otra)."""
+        adjust = (self._mask_owner() or {}).get("adjust") or {}
+        key, _label, color = MASK_CURVE_CHANNELS[
+            self.mask_curve_channel.currentIndex()]
+        self.mask_curve.blockSignals(True)
+        self.mask_curve.set_curve(adjust.get(key) or engine.DEFAULT_CURVE,
+                                  color)
+        par = [adjust.get(k, 0.0) / 100.0
+               for k in ("p_shadows", "p_darks", "p_lights", "p_highlights")]
+        self.mask_curve.set_parametric(
+            engine._parametric_lut(*par, n=256) if any(par) else None)
+        self.mask_curve.blockSignals(False)
 
     def reset_mask_curve(self):
         m = self._mask_owner()
         if m is None:
             return
-        m.setdefault("adjust", {})[engine.MASK_CURVE_KEY] =             [list(p) for p in engine.DEFAULT_CURVE]
-        self.mask_curve.set_curve(engine.DEFAULT_CURVE)
+        m.setdefault("adjust", {})[self._mask_curve_key()] = \
+            [list(p) for p in engine.DEFAULT_CURVE]
+        self._sync_mask_curve()
+        self._save_masks()
+        self.request_render()
+
+    # --- mezclador de color de la mascara ---
+
+    def on_mask_band_selected(self, band):
+        self.mask_band = band
+        for key, btn in self.mask_band_buttons.items():
+            btn.setChecked(key == band)
+        self._sync_mask_hsl()
+        self._update_mask_hsl_gradients()
+
+    def _update_mask_hsl_gradients(self):
+        h = BAND_HUES[self.mask_band]
+        set_slider_gradient(self.mask_hsl_sliders["h"],
+                            [hue_color(h - 30), hue_color(h), hue_color(h + 30)])
+        set_slider_gradient(self.mask_hsl_sliders["s"],
+                            [hue_color(h, s=0.04, v=0.60), hue_color(h, s=1.0)])
+        set_slider_gradient(self.mask_hsl_sliders["l"],
+                            [hue_color(h, s=0.90, v=0.15),
+                             hue_color(h, s=0.45, v=1.0)])
+
+    def _sync_mask_hsl(self):
+        adjust = (self._mask_owner() or {}).get("adjust") or {}
+        for comp in "hsl":
+            v = adjust.get(f"hsl_{self.mask_band}_{comp}", 0.0)
+            sl = self.mask_hsl_sliders[comp]
+            sl.blockSignals(True)
+            sl.setValue(int(round(v)))
+            sl.blockSignals(False)
+            self.mask_hsl_labels[comp].setText(str(int(v)))
+        # un punto en los colores que esta mascara ya toca
+        for band, btn in self.mask_band_buttons.items():
+            usado = any(adjust.get(f"hsl_{band}_{c}") for c in "hsl")
+            btn.setText("•" if usado else "")
+
+    def on_mask_hsl(self, comp, value):
+        m = self._mask_owner()
+        if m is None:
+            self.statusBar().showMessage("Crea primero una máscara")
+            return
+        m.setdefault("adjust", {})[f"hsl_{self.mask_band}_{comp}"] = float(value)
+        self.mask_hsl_labels[comp].setText(str(int(value)))
+        btn = self.mask_band_buttons[self.mask_band]
+        btn.setText("•" if any(m["adjust"].get(f"hsl_{self.mask_band}_{c}")
+                               for c in "hsl") else "")
+        self._last_edit_key = "mask"
+        self.mask_save_timer.start()
+        self._throttle_render()
+
+    def reset_mask_hsl(self):
+        m = self._mask_owner()
+        if m is None:
+            return
+        for k in engine.MASK_HSL_KEYS:
+            m.setdefault("adjust", {})[k] = 0.0
+        self._sync_mask_hsl()
         self._save_masks()
         self.request_render()
 
@@ -5806,6 +6394,8 @@ class MainWindow(QMainWindow):
             return
         nombre = self._mask_name(comp)
         menu = QMenu(self)
+        menu.addAction(icon("mdi6.rename-outline"), "Cambiar nombre…",
+                       self.rename_mask)
         menu.addAction(icon("mdi6.invert-colors"), f"Invertir «{nombre}»",
                        lambda: self.mask_invert.setChecked(
                            not self.mask_invert.isChecked()))
@@ -5825,6 +6415,69 @@ class MainWindow(QMainWindow):
         menu.addAction(icon("mdi6.delete-outline"), f"Eliminar «{nombre}»",
                        self.delete_mask)
         menu.exec(self.mask_list.mapToGlobal(pos))
+
+    def rename_mask(self):
+        """Ponerle nombre a la mascara (o componente) elegida: «Cara Ana»,
+        «Cielo», «Viñeta»... Vacio = vuelve al nombre de su tipo."""
+        m = self._current_mask()
+        if m is None:
+            return
+        texto, ok = QInputDialog.getText(
+            self, "Nombre de la máscara", "Nombre:", text=self._mask_name(m))
+        if not ok:
+            return
+        texto = texto.strip()
+        if texto:
+            m["name"] = texto
+        else:
+            m.pop("name", None)
+        i, j = self._mask_row()
+        self._save_masks()
+        self._refresh_mask_list(select=i, sub=j)
+
+    def _fill_combine_menu(self, menu, op):
+        """Menu de los botones Añadir / Restar / Intersectar: una forma
+        nueva o una mascara que ya tienes."""
+        menu.clear()
+        i, _j = self._mask_row()
+        masks = self._masks()
+        if i is None or not masks:
+            menu.addAction("Elige primero una máscara de la lista").setEnabled(False)
+            return
+        self._component_menu(menu, i, op)
+        otras = [(k, m) for k, m in enumerate(masks) if k != i]
+        if otras:
+            menu.addSeparator()
+            sub = menu.addMenu(icon("mdi6.layers-outline"),
+                               "Con una máscara que ya tengo")
+            for k, m in otras:
+                sub.addAction(f"{k + 1}. {self._mask_name(m)}",
+                              lambda kk=k, o=op: self._merge_masks(i, kk, o))
+
+    def _merge_masks(self, i, k, op):
+        """Mete la mascara `k` dentro de la `i` como componente (sus ajustes
+        dejan de contar: manda la receta de `i`)."""
+        masks = self._masks()
+        if not (0 <= i < len(masks) and 0 <= k < len(masks)) or i == k:
+            return
+        padre = masks[i]
+        comp = masks.pop(k)
+        comp.pop("adjust", None)
+        if op != "intersect":
+            comp["op"] = op
+        else:
+            comp.pop("op", None)
+        padre.setdefault("intersect", []).append(comp)
+        i = masks.index(padre)
+        self._save_masks()
+        self._refresh_mask_list(select=i, sub=len(padre["intersect"]) - 1)
+        self._update_mask_overlay()
+        self.request_render()
+        a, b = self._mask_name(padre), self._mask_name(comp)
+        self.statusBar().showMessage({
+            "add": f"«{b}» añadida a «{a}»",
+            "subtract": f"«{b}» restada de «{a}»",
+        }.get(op, f"«{a}» ahora solo deja lo que también está en «{b}»"))
 
     def _component_menu(self, sub, i, op):
         """Submenu con los tipos de mascara; el elegido se crea como
@@ -6056,12 +6709,23 @@ class MainWindow(QMainWindow):
             if self.a_brush.isChecked():
                 self.a_brush.setChecked(False)
             self._uncheck_refine()
+            self._uncheck_pickers()
         self.mask_brush_on = on
+        self.preview.stroke_ink = not (on or self.mask_refine_sign)
         self.preview.set_brush_mode(on or self.mask_refine_sign != 0)
         self._update_mask_overlay()
         if on:
             self.statusBar().showMessage(
                 "Pinta la zona a ajustar; con «Quitar» activado el pincel borra")
+
+    def _uncheck_pickers(self):
+        """Apaga los cuentagotas (profundidad, rango, color...): al pintar,
+        el clic tiene que ser del pincel. Antes el de profundidad seguia
+        encendido tras crear la mascara y «Restar» solo movia el rango."""
+        for btn in (self.pick_btn, self.curve_target_btn, self.mix_target_btn,
+                    self.range_pick_btn, self.depth_pick_btn):
+            if btn.isChecked():
+                btn.setChecked(False)
 
     def _uncheck_refine(self):
         for btn in (self.mask_refine_add, self.mask_refine_sub):
@@ -6086,12 +6750,15 @@ class MainWindow(QMainWindow):
                 self.mask_brush_btn.setChecked(False)
             if self.a_brush.isChecked():
                 self.a_brush.setChecked(False)
+            self._uncheck_pickers()
             self.preview.set_mask_draw_mode(None)
             self.mask_refine_sign = sign
         else:
             self.mask_refine_sign = (1 if self.mask_refine_add.isChecked()
                                      else -1 if self.mask_refine_sub.isChecked()
                                      else 0)
+        self.preview.stroke_ink = not (self.mask_refine_sign
+                                       or self.mask_brush_on)
         self.preview.set_brush_mode(self.mask_refine_sign != 0
                                     or self.mask_brush_on)
         self._update_mask_overlay()
@@ -6382,6 +7049,12 @@ class MainWindow(QMainWindow):
         se actualiza el velo rojo (barato y fluido); la foto se revela una
         sola vez al soltar, como en Lightroom."""
         self._last_edit_key = "mask"  # el borrador puede saltarse el detalle
+        m = self._current_mask()
+        if m and m.get("type") in ("radial", "poly"):
+            # el tirador de dureza mueve tambien el deslizador Desvanecido
+            self.mask_feather.blockSignals(True)
+            self.mask_feather.setValue(int(round(m.get("feather", 50.0))))
+            self.mask_feather.blockSignals(False)
         self.mask_save_timer.start()
         self._throttle_overlay()
         if not dragging:
@@ -6415,10 +7088,12 @@ class MainWindow(QMainWindow):
         if self.panel_stack.currentIndex() == 2 and self.preview._has_photo:
             self._show_mask_overlay(mask)
 
-    def _show_mask_overlay(self, m):
-        """Pinta el velo azul de la mascara `m` sobre la foto."""
-        if (not self.mask_show_overlay.isChecked()
-                or getattr(self, "_overlay_suspended", False)):
+    def _show_mask_overlay(self, m, force=False):
+        """Pinta el velo azul de la mascara `m` sobre la foto. `force`: aunque
+        la casilla este apagada (velo en vivo mientras pintas)."""
+        force = force or getattr(self, "_veil_hold", False)
+        if not force and (not self.mask_show_overlay.isChecked()
+                          or getattr(self, "_overlay_suspended", False)):
             self.preview.set_mask_overlay(None)
             return
         pm = self.preview._item.pixmap()
@@ -6657,6 +7332,199 @@ class MainWindow(QMainWindow):
         if self.current_path:
             self.store.set(self.current_path, self.current_edits)
         self.request_render()
+
+    # ---------- Antes | Despues ----------
+
+    def _before_edits(self):
+        """El encuadre que tiene ahora la mitad editada, sin ningun ajuste."""
+        e = self.current_edits
+        if self.a_brush.isChecked():
+            return {}
+        geo = {k: e[k] for k in ("rot90", "straighten", "flip_h", "flip_v")
+               if e.get(k)}
+        if e.get("crop") and not self.crop_mode:
+            geo["crop"] = e["crop"]
+        return geo
+
+    def _build_ab_bar(self):
+        """Herramientas de la vista Antes | Despues, para entrenar el ojo."""
+        bar = QWidget()
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(6, 2, 6, 2)
+        h.setSpacing(6)
+        self.ab_link = QPushButton(icon("mdi6.link-variant"), "Zoom unido")
+        self.ab_link.setCheckable(True)
+        self.ab_link.setChecked(True)
+        self.ab_link.setToolTip(
+            "Unido: las dos mitades hacen zoom y se mueven juntas.\n"
+            "Suelto: cada mitad tiene su zoom; arrastra la izquierda por\n"
+            "su cuenta (o déjala quieta mientras te mueves por la otra).")
+        self.ab_link.toggled.connect(self._ab_link_toggled)
+        h.addWidget(self.ab_link)
+        self.ab_left = QComboBox()
+        self.ab_left.addItems(["Comparar con: original sin editar",
+                               "Comparar con: foto de referencia…"])
+        self.ab_left.setToolTip(
+            "Referencia: pon a la izquierda una foto que te guste (tuya ya\n"
+            "terminada o de otro fotógrafo, JPG o RAW) y edita la tuya hasta\n"
+            "que se sienta igual. Se queda aunque cambies de foto.")
+        self.ab_left.activated.connect(self._ab_left_changed)
+        h.addWidget(self.ab_left)
+        b_swap = QPushButton(icon("mdi6.swap-horizontal"), "Cambiar lados")
+        b_swap.setToolTip("Pasa tu edición a la izquierda y el antes a la derecha")
+        b_swap.clicked.connect(self._ab_swap_sides)
+        h.addWidget(b_swap)
+        b_half = QPushButton(icon("mdi6.arrow-split-vertical"), "Mitad y mitad")
+        b_half.setToolTip("Vuelve a poner el divisor al centro.\n"
+                          "Arrastra la barra del medio para dar más sitio a un lado.")
+        b_half.clicked.connect(self._ab_half)
+        h.addWidget(b_half)
+        h.addSpacing(12)
+        h.addWidget(QLabel("Fondo:"))
+        self.ab_bg = QComboBox()
+        self.ab_bg.addItems(["Gris oscuro", "Negro", "Gris medio", "Blanco"])
+        self.ab_bg.setToolTip(
+            "El color alrededor de la foto engaña al ojo: sobre negro todo\n"
+            "parece más claro y saturado; sobre blanco, más oscuro.\n"
+            "Gris medio es el más honesto para juzgar luz y color.\n"
+            "Blanco ayuda a imaginar la foto impresa en papel.")
+        self.ab_bg.currentIndexChanged.connect(self._ab_bg_changed)
+        h.addWidget(self.ab_bg)
+        h.addStretch(1)
+        return bar
+
+    def _ab_link_toggled(self, on):
+        self.before_view.linked = on
+        self.ab_link.setText("Zoom unido" if on else "Zoom suelto")
+        self.ab_link.setIcon(icon("mdi6.link-variant" if on
+                                  else "mdi6.link-variant-off"))
+        self.before_view.setDragMode(QGraphicsView.NoDrag if on
+                                     else QGraphicsView.ScrollHandDrag)
+        if on:
+            self._sync_before()
+
+    def _ab_left_changed(self, idx):
+        if idx == 1:
+            path, _f = QFileDialog.getOpenFileName(
+                self, "Foto de referencia",
+                os.path.dirname(self.current_path or ""),
+                "Fotos (*.jpg *.jpeg *.png *.tif *.tiff *.dng *.cr2 *.cr3"
+                " *.nef *.arw *.raf *.orf *.rw2 *.heic)")
+            if not path:
+                self.ab_left.setCurrentIndex(0 if not self._ab_ref else 1)
+                return
+            self._ab_ref = path
+            self.ab_left.setItemText(1, "Comparar con: "
+                                     + os.path.basename(path) + " (cambiar…)")
+            # una referencia es otra foto: su zoom no puede ir unido
+            self.ab_link.setChecked(False)
+        else:
+            self._ab_ref = None
+            self.ab_left.setItemText(1, "Comparar con: foto de referencia…")
+        self._before = None
+        self._ab_labels()
+        self._request_before()
+
+    def _ab_labels(self):
+        self._lab_antes.setText("REFERENCIA" if self._ab_ref else "ANTES")
+        self._lab_antes.adjustSize()
+
+    def _ab_swap_sides(self):
+        self._ab_swap = not self._ab_swap
+        a, b = self.ab_split.sizes()
+        if self._ab_swap:
+            self.ab_split.insertWidget(0, self.preview)
+        else:
+            self.ab_split.insertWidget(0, self.before_view)
+        self.ab_split.setSizes([b, a])
+
+    def _ab_half(self):
+        w = sum(self.ab_split.sizes())
+        self.ab_split.setSizes([w // 2, w - w // 2])
+
+    _AB_FONDOS = ["#1e1e1e", "#000000", "#777777", "#ffffff"]
+
+    def _ab_bg_changed(self, idx):
+        c = QColor(self._AB_FONDOS[idx])
+        self.preview.setBackgroundBrush(c)
+        self.before_view.setBackgroundBrush(c)
+
+    def toggle_compare(self, on):
+        self.ab_bar.setVisible(on)
+        if not on:
+            self._ab_bg_changed(0)       # fuera de la comparacion, lo de siempre
+        else:
+            self._ab_bg_changed(self.ab_bg.currentIndex())
+            self._ab_half()
+        self.before_view.setVisible(on)
+        self._lab_antes.setVisible(on)
+        self._lab_despues.setVisible(on)
+        if on:
+            self.preview._fit = True   # las dos mitades enteras al empezar
+            QTimer.singleShot(0, self.preview._refit)
+            self._request_before()
+            self.statusBar().showMessage(
+                "Antes | Después — pulsa Y para volver a la vista normal")
+        else:
+            QTimer.singleShot(0, lambda: self.preview._fit
+                              and self.preview._refit())
+
+    def _request_before(self):
+        path = self.current_path
+        if not path or path not in self.base_cache:
+            return
+        if self._ab_ref:
+            # foto de referencia: como la abriria la camara, y se queda
+            # aunque cambies de foto
+            key = ("ref", self._ab_ref)
+            if key in (self._before, self._before_pedido):
+                return
+            self.before_view.clear_photo("Cargando referencia…")
+            self._before_pedido = key
+            self.fast_pool.start(BeforeJob(self._ab_ref, None, {}, key,
+                                           self.signals))
+            return
+        geo = self._before_edits()
+        key = (path, id(self.base_cache[path]),
+               json.dumps(geo, sort_keys=True))
+        if key in (self._before, self._before_pedido):
+            return
+        if self._before is None or self._before[0] != path:
+            self.before_view.clear_photo("Cargando…")
+        self._before_pedido = key
+        self.fast_pool.start(BeforeJob(path, self.base_cache[path], geo, key,
+                                       self.signals))
+
+    def on_before_ready(self, path, key, image):
+        if key != self._before_pedido:
+            return       # llego tarde: ya se pidio otro encuadre u otra foto
+        self._before = key
+        self._before_pedido = None
+        self.before_view.set_photo(QPixmap.fromImage(image), fit=True)
+        self._sync_before()
+
+    def _sync_before(self):
+        """La mitad «Antes» copia el zoom y el punto mirado de la editada.
+        Las dos pueden tener distinta resolucion (borrador / calidad
+        completa), asi que se iguala en proporcion a la foto, no en pixeles."""
+        bv, pv = self.before_view, self.preview
+        if (not bv.linked or not bv.isVisible() or not bv._has_photo
+                or not pv._has_photo):
+            return
+        pp, bp = pv._item.pixmap(), bv._item.pixmap()
+        if pp.isNull() or bp.isNull() or not bp.width():
+            return
+        if pv._fit:
+            bv._fit = True
+            bv._refit()
+            return
+        bv._fit = False
+        k = pv.transform().m11() * pp.width() / float(bp.width())
+        c = pv.mapToScene(pv.viewport().rect().center())
+        bv.resetTransform()
+        bv.scale(k, k)
+        bv.centerOn(c.x() / pp.width() * bp.width(),
+                    c.y() / pp.height() * bp.height())
 
     def toggle_original(self, on):
         if not self.current_path:
@@ -7158,25 +8026,44 @@ class MainWindow(QMainWindow):
             QApplication.processEvents()
         return cb
 
+    def quitar_fondo(self):
+        """Ventana de la varita magica sobre la foto revelada actual."""
+        if not self.current_path or self._hist_arr is None:
+            QMessageBox.information(self, APP_NAME, "Abre una foto primero.")
+            return
+        alfa = loader.load_alpha(self.current_path)
+        if alfa is not None:
+            # la transparencia del archivo, girada y recortada como la foto
+            alfa = engine.detail_geometry(
+                np.repeat(alfa[..., None], 3, axis=2),
+                self.current_edits)[..., 0]
+        dlg = QuitarFondoDialog(self, self._hist_arr,
+                                self.current_edits.get("bg_remove"), alfa)
+        dlg.resize(1400, 860)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        cfg = dlg.resultado()
+        if cfg:
+            self.current_edits["bg_remove"] = cfg
+            self.statusBar().showMessage(
+                "Fondo quitado: se aplica al exportar (sale en PNG transparente)", 8000)
+        else:
+            self.current_edits.pop("bg_remove", None)
+            self.statusBar().showMessage("Sin quitar fondo", 5000)
+        self.store.set(self.current_path, self.current_edits)
+
     def export_selected(self):
         items = self.film.selectedItems()
         if not items:
             QMessageBox.information(self, APP_NAME, "Selecciona al menos una foto en la tira.")
             return
-        out_dir = QFileDialog.getExistingDirectory(self, "Carpeta de destino para los JPEG")
-        if not out_dir:
+        dlg = ExportDialog(self, self._hist_arr, len(items),
+                           (ajustes.get("exportar") or {}).get("carpeta", ""))
+        if dlg.exec() != QDialog.Accepted:
             return
-        out_dir = Path(out_dir)
-
-        # tamano de salida: original o superresolucion IA (Real-ESRGAN)
-        opciones = ["Tamaño original",
-                    "2× — superresolución IA",
-                    "4× — superresolución IA"]
-        eleccion, ok = QInputDialog.getItem(
-            self, "Exportar", "Tamaño de exportación:", opciones, 0, False)
-        if not ok:
-            return
-        sr_scale = {opciones[0]: 1, opciones[1]: 2, opciones[2]: 4}[eleccion]
+        out_dir = Path(dlg.carpeta.text().strip())
+        sr_scale = dlg.escala()
+        self._export_cfg = dlg.config()
         if sr_scale > 1 and not upscale.model_available():
             if QMessageBox.question(
                     self, APP_NAME,
@@ -7276,7 +8163,7 @@ class MainWindow(QMainWindow):
                         f"Profundidad IA en {path.name}…", progress)
                 if "face_part" in mask_types and face_parse.model_available():
                     ai_masks["face_labels"] = self._export_ai_step(
-                        path, "fpl2-" + diskcache.result_key(base),
+                        path, "fpl3-" + diskcache.result_key(base),
                         lambda b=base: face_parse.parse_labels(b),
                         f"Retrato IA en {path.name}…", progress)
                 ai_masks = ai_masks or None
@@ -7329,17 +8216,61 @@ class MainWindow(QMainWindow):
                         progress_cb=self._export_progress(
                             progress,
                             f"Superresolución {sr_scale}× en {path.name}…"))
-                dest = out_dir / (path.stem + ".jpg")
+                cfg = self._export_cfg
+                propio = (self.store.get(path) or {}).get("bg_remove")
+                alfa_origen = None
+                if cfg["formato"] == "PNG" or fondo.activo(propio):
+                    alfa_origen = loader.load_alpha(path)
+                    if alfa_origen is not None:
+                        alfa_origen = engine.detail_geometry(
+                            np.repeat(alfa_origen[..., None], 3, axis=2),
+                            edits)[..., 0]
+                        alfa_origen = cv2.resize(
+                            alfa_origen, (out.shape[1], out.shape[0]),
+                            interpolation=cv2.INTER_LINEAR)
+                png = (cfg["formato"] == "PNG" or cfg["quitar_fondo"]
+                       or fondo.activo(propio))
+                dest = out_dir / (path.stem + (".png" if png else ".jpg"))
+                if fondo.activo(propio) or (alfa_origen is not None
+                                            and not cfg["quitar_fondo"]):
+                    # lo hecho en «Quitar fondo» manda sobre lo de la ventana
+                    # de exportar; y un PNG transparente sigue transparente
+                    alfa_ia = None
+                    if fondo.necesita_ia(propio):
+                        progress.setLabelText(f"Quitando fondo en {path.name}…")
+                        QApplication.processEvents()
+                        alfa_ia = fondo.alfa_por_ia(out)
+                    out = fondo.aplicar_edicion(out, propio, alfa_ia, alfa_origen)
+                    out = cv2.cvtColor(out, cv2.COLOR_RGBA2BGRA)
+                elif cfg["quitar_fondo"]:
+                    alfa_ia = None
+                    if cfg["metodo"] == "ia":
+                        progress.setLabelText(f"Quitando fondo en {path.name}…")
+                        QApplication.processEvents()
+                        alfa_ia = fondo.alfa_por_ia(out)
+                    out = fondo.quitar(out, dict(cfg, recortar=False),
+                                       alfa_ia=alfa_ia)
+                    if alfa_origen is not None:
+                        out[..., 3] = (out[..., 3] * alfa_origen + 0.5).astype(np.uint8)
+                    if cfg.get("recortar"):
+                        out = fondo.recortar(out)
+                    out = cv2.cvtColor(out, cv2.COLOR_RGBA2BGRA)
+                else:
+                    out = cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
                 # cv2.imwrite falla en Windows con rutas con tildes o enes
                 # (p.ej. "Héctor") sin avisar: no escribe nada y no lanza
                 # excepcion, asi que la exportacion se daba por buena sin
                 # serlo. Codificar en memoria y escribir con Path si
                 # funciona con cualquier ruta.
-                ok, buf = cv2.imencode(
-                    ".jpg", cv2.cvtColor(out, cv2.COLOR_RGB2BGR),
-                    [cv2.IMWRITE_JPEG_QUALITY, 92])
+                if png:
+                    ok, buf = cv2.imencode(".png", out,
+                                           [cv2.IMWRITE_PNG_COMPRESSION, 3])
+                else:
+                    ok, buf = cv2.imencode(
+                        ".jpg", out,
+                        [cv2.IMWRITE_JPEG_QUALITY, int(cfg["calidad"])])
                 if not ok:
-                    raise OSError(f"no se pudo generar el JPEG de {path.name}")
+                    raise OSError(f"no se pudo generar el archivo de {path.name}")
                 dest.write_bytes(buf.tobytes())
                 done += 1
             except ai.Cancelled:

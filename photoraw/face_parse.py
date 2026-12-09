@@ -60,12 +60,28 @@ def _get_session():
     return _session
 
 
+def _para_analizar(img):
+    """Copia aclarada SOLO para que la IA vea las caras. La foto de un RAW
+    llega sin revelar, muy oscura (mediana ~0,07 en IMG_3210): el detector
+    no encontraba las caras pequenas y el modelo de zonas confundia la piel
+    con el pelo (salia la mitad de la piel). Se lleva la luz media a la de
+    una foto normal con una curva gamma; la mascara no cambia de sitio."""
+    img = np.clip(np.asarray(img, np.float32), 0.0, 1.0)
+    y = img @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    med = float(np.median(y[::4, ::4]))
+    if 0.0 < med < 0.30:
+        g = np.log(0.40) / np.log(max(med, 1e-3))
+        img = np.power(img, np.float32(g))
+    return img
+
+
 def parse_labels(img):
     """img: float32 RGB 0..1. Devuelve un mapa uint8 h x w con la zona de
     cada pixel (0 = nada) uniendo todas las caras detectadas, o un mapa de
     ceros si no hay caras."""
     h, w = img.shape[:2]
     labels = np.zeros((h, w), np.uint8)
+    img = _para_analizar(img)
     bgr = cv2.cvtColor((np.clip(img, 0, 1) * 255).astype(np.uint8),
                        cv2.COLOR_RGB2BGR)
     pts_list = faces._detect_faces(bgr)
